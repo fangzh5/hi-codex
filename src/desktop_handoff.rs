@@ -166,14 +166,18 @@ pub struct Desktop {
     windows: Vec<(HWND, Target)>,
     app_id: String,
 }
+
+// Package family and Application Id from the Codex Desktop MSIX manifest.
+const CODEX_APP_ID: &str = "OpenAI.Codex_2p2nqsd0c76g0!App";
+
 impl Desktop {
-    pub fn discover() -> Result<Self, String> {
+    pub fn discover() -> Result<Option<Self>, String> {
         let mut windows: Vec<(HWND, Target)> = Vec::new();
         if unsafe { EnumWindows(Some(collect), &mut windows as *mut _ as LPARAM) } == 0 {
             return Err("Could not inspect Codex windows. Nothing changed.".into());
         }
         if windows.is_empty() {
-            return Err("No supported Codex Desktop window found. Open Codex and retry.".into());
+            return Ok(None);
         }
         if windows.iter().any(|(_, t)| t.path != windows[0].1.path) {
             return Err(
@@ -196,7 +200,7 @@ impl Desktop {
             );
         }
         let app_id = String::from_utf16_lossy(&id[..length as usize - 1]);
-        Ok(Self { windows, app_id })
+        Ok(Some(Self { windows, app_id }))
     }
     pub fn close(&self, mut timeout: impl FnMut() -> CloseChoice) -> Result<(), String> {
         // Quit is application-wide; sending it once avoids duplicate quit dialogs.
@@ -277,8 +281,9 @@ impl Desktop {
         }
         Ok(())
     }
-    pub fn open(&self) -> Result<(), String> {
-        let path: Vec<u16> = format!("shell:AppsFolder\\{}", self.app_id)
+    pub fn open(previous: Option<&Self>) -> Result<(), String> {
+        let app_id = previous.map_or(CODEX_APP_ID, |desktop| desktop.app_id.as_str());
+        let path: Vec<u16> = format!("shell:AppsFolder\\{app_id}")
             .encode_utf16()
             .chain(Some(0))
             .collect();
@@ -298,11 +303,7 @@ impl Desktop {
         }
         let end = Instant::now() + Duration::from_secs(20);
         loop {
-            if Self::discover().is_ok_and(|d| {
-                d.windows
-                    .iter()
-                    .any(|(_, t)| t.path == self.windows[0].1.path)
-            }) {
+            if matches!(Self::discover(), Ok(Some(d)) if d.app_id.eq_ignore_ascii_case(app_id)) {
                 return Ok(());
             }
             if Instant::now() >= end {
@@ -320,14 +321,16 @@ pub enum CloseChoice {
 }
 
 pub fn sequence(
-    close: impl FnOnce() -> Result<(), String>,
+    close: Option<impl FnOnce() -> Result<(), String>>,
     switch: impl FnOnce() -> Result<bool, String>,
     verify: impl FnOnce() -> Result<(), String>,
     open: impl FnOnce() -> Result<(), String>,
     mut progress: impl FnMut(&str),
 ) -> Result<bool, String> {
-    progress("Closing…");
-    close()?;
+    if let Some(close) = close {
+        progress("Closing…");
+        close()?;
+    }
     progress("Switching…");
     let changed = switch()?;
     progress("Verifying…");
@@ -360,7 +363,7 @@ mod tests {
     #[test]
     fn close_failure_never_changes_auth() {
         assert!(sequence(
-            || Err("busy".into()),
+            Some(|| Err("busy".into())),
             || panic!("must not switch"),
             || panic!(),
             || panic!(),
@@ -371,7 +374,7 @@ mod tests {
     #[test]
     fn verification_failure_never_reopens() {
         assert!(sequence(
-            || Ok(()),
+            Some(|| Ok(())),
             || Ok(true),
             || Err("wrong identity".into()),
             || panic!("must not reopen"),
@@ -383,7 +386,7 @@ mod tests {
     fn successful_flow_has_ordered_progress() {
         let mut stages = Vec::new();
         assert!(sequence(
-            || Ok(()),
+            Some(|| Ok(())),
             || Ok(true),
             || Ok(()),
             || Ok(()),
@@ -391,5 +394,30 @@ mod tests {
         )
         .unwrap());
         assert_eq!(stages, ["Closing…", "Switching…", "Verifying…", "Opening…"]);
+    }
+
+    #[test]
+    fn closed_desktop_switches_verifies_and_opens_without_closing() {
+        let mut stages = Vec::new();
+        let step = std::cell::Cell::new(0);
+        assert!(sequence(
+            None::<fn() -> Result<(), String>>,
+            || {
+                step.set(1);
+                Ok(true)
+            },
+            || {
+                assert_eq!(step.replace(2), 1);
+                Ok(())
+            },
+            || {
+                assert_eq!(step.replace(3), 2);
+                Ok(())
+            },
+            |s| stages.push(s.to_owned()),
+        )
+        .unwrap());
+        assert_eq!(step.get(), 3);
+        assert_eq!(stages, ["Switching…", "Verifying…", "Opening…"]);
     }
 }

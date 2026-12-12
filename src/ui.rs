@@ -455,7 +455,7 @@ fn begin_account_action(action: AccountAction) {
                     manager.preflight_switch(&key)?;
                     let desktop = crate::desktop_handoff::Desktop::discover()?;
                     let changed = crate::desktop_handoff::sequence(
-                        || {
+                        desktop.as_ref().map(|desktop| move || {
                             desktop.close(|| unsafe {
                             let message=wide("Codex is still running. Force close may interrupt tasks and lose unsaved work.\n\nYes: Force close Codex Desktop\nNo: Wait another 15 seconds\nCancel: Stop switching");
                             match MessageBoxW(WINDOW.load(Ordering::Acquire),message.as_ptr(),wide("Codex is still running").as_ptr(),MB_YESNOCANCEL | MB_DEFBUTTON3 | MB_ICONWARNING) {
@@ -464,7 +464,7 @@ fn begin_account_action(action: AccountAction) {
                                 _ => crate::desktop_handoff::CloseChoice::Cancel,
                             }
                         })
-                        },
+                        }),
                         || manager.switch(&key),
                         || {
                             if manager.list()?.active_key.as_deref() == Some(&key) {
@@ -473,7 +473,7 @@ fn begin_account_action(action: AccountAction) {
                                 Err("Switched account could not be verified. Codex was not reopened.".into())
                             }
                         },
-                        || desktop.open(),
+                        || crate::desktop_handoff::Desktop::open(desktop.as_ref()),
                         |stage| {
                             if let Some(mut state) = STATE.get().and_then(|s| s.lock().ok()) {
                                 state.account_feedback = Some(stage.into());
