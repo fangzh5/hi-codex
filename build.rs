@@ -2,7 +2,7 @@ fn main() {
     #[cfg(target_os = "windows")]
     {
         let mut resource = winres::WindowsResource::new();
-        resource.set_icon("assets/hicodex_icon/hicodex.ico");
+        resource.set_icon("assets/icons/hicodex.ico");
         resource.set("ProductName", "HiCodex");
         resource.set("FileDescription", "HiCodex");
         resource.set("OriginalFilename", "HiCodex.exe");

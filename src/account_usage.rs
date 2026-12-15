@@ -63,16 +63,19 @@ pub fn reconcile(rows: &mut Vec<Row>, list: AccountList) {
         .collect();
 }
 
-pub fn display_label(row: &Row, index: usize, visible: bool) -> String {
-    if visible {
-        let name = if row.account.alias.is_empty() {
-            &row.account.email
-        } else {
-            &row.account.alias
-        };
-        format!("Account {} · {}", index + 1, name)
+pub fn panel_label(rows: &[Row], index: usize, visible: bool) -> String {
+    let name = rows[index].account.display_name(visible);
+    let duplicate = rows.iter().enumerate().any(|(other, row)| {
+        other != index
+            && row
+                .account
+                .display_name(visible)
+                .eq_ignore_ascii_case(&name)
+    });
+    if duplicate {
+        format!("#{} {name}", index + 1)
     } else {
-        format!("Account {}", index + 1)
+        name
     }
 }
 
@@ -112,8 +115,13 @@ mod tests {
         assert!(!rows[1].active);
         assert_eq!(rows[1].updated_at, Some(123));
         assert!(rows[0].usage.is_none());
-        assert!(!display_label(&rows[1], 1, false).contains("private"));
-        assert!(!display_label(&rows[1], 1, false).contains("Private alias"));
+        assert_eq!(panel_label(&rows, 1, false), "#2 Pr**");
+        assert_eq!(panel_label(&rows, 1, true), "#2 Private alias");
+        rows[0].account.alias = "Work".into();
+        rows[1].account.alias.clear();
+        assert_eq!(panel_label(&rows, 0, false), "Wo**");
+        assert_eq!(panel_label(&rows, 1, false), "pr**");
+        assert_eq!(panel_label(&rows, 1, true), "private@example.invalid");
     }
     #[test]
     fn failed_refresh_preserves_cached_values_and_is_not_reported_as_zero() {

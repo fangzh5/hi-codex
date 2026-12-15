@@ -59,15 +59,35 @@ impl std::fmt::Debug for Account {
     }
 }
 
+pub fn masked_name(name: &str) -> String {
+    let name = name.trim();
+    if name == "Phone login" {
+        return "**".to_owned();
+    }
+    let local = name.split('@').next().unwrap_or_default();
+    // Keep at least one character private, even for short aliases or email names.
+    let visible = local.chars().take(3).count().saturating_sub(1);
+    let prefix: String = local.chars().take(visible).collect();
+    format!("{prefix}**")
+}
+
 impl Account {
-    pub fn label(&self, visible: bool, index: usize) -> String {
-        let mut label = format!("Account {}", index + 1);
+    pub fn display_name(&self, visible: bool) -> String {
+        let name = if self.alias.is_empty() {
+            &self.email
+        } else {
+            &self.alias
+        };
         if visible {
-            let name = if self.alias.is_empty() {
-                &self.email
-            } else {
-                &self.alias
-            };
+            name.clone()
+        } else {
+            masked_name(name)
+        }
+    }
+
+    pub fn label(&self, visible: bool, index: usize) -> String {
+        let mut label = format!("Account {} — {}", index + 1, self.display_name(visible));
+        if visible {
             let workspace: String = self
                 .key
                 .rsplit_once("::")
@@ -76,7 +96,7 @@ impl Account {
                 .chars()
                 .take(8)
                 .collect();
-            label.push_str(&format!(" — {name} [{workspace}]"));
+            label.push_str(&format!(" [{workspace}]"));
         }
         // Win32 menus interpret ampersands as accelerators.
         format!(
@@ -573,13 +593,17 @@ impl AccountManager {
         Ok(())
     }
 
-    pub fn list(&self) -> Result<AccountList, String> {
-        let store = self.load()?;
-        let active_key = read_bounded(&self.auth_path())
+    pub fn active_key(&self) -> Option<String> {
+        read_bounded(&self.auth_path())
             .ok()
             .and_then(|bytes| json_bytes(&bytes).ok())
             .and_then(|auth| identity(&auth).ok())
-            .map(|account| account.key);
+            .map(|account| account.key)
+    }
+
+    pub fn list(&self) -> Result<AccountList, String> {
+        let store = self.load()?;
+        let active_key = self.active_key();
         let accounts = store["accounts"]
             .as_array()
             .unwrap()
@@ -1118,14 +1142,24 @@ mod tests {
     }
 
     #[test]
+    fn masked_names_hide_domains_and_short_identifiers() {
+        assert_eq!(masked_name("sample@example.invalid"), "sa**");
+        assert_eq!(masked_name("张三丰"), "张三**");
+        assert_eq!(masked_name("张三"), "张**");
+        assert_eq!(masked_name("a@example.invalid"), "**");
+        assert_eq!(masked_name("Phone login"), "**");
+        assert_eq!(masked_name(""), "**");
+    }
+
+    #[test]
     fn stable_identity_distinguishes_workspaces_and_hides_labels() {
         let mut a = identity(&auth("user", "personal", "a")).unwrap();
         let mut b = identity(&auth("user", "team", "b")).unwrap();
         a.alias = "Private & work".into();
         b.alias = a.alias.clone();
         assert_ne!(a.key, b.key);
-        assert_eq!(a.label(false, 0), "Account 1 (plus)");
-        assert_eq!(b.label(false, 1), "Account 2 (plus)");
+        assert_eq!(a.label(false, 0), "Account 1 — Pr** (plus)");
+        assert_eq!(b.label(false, 1), "Account 2 — Pr** (plus)");
         assert_ne!(a.label(true, 0), b.label(true, 1));
         assert!(a.label(true, 0).contains("Private && work [personal]"));
         assert!(b.label(true, 1).contains("[team]"));

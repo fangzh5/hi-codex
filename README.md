@@ -8,7 +8,7 @@ A lightweight Windows taskbar utility for Codex usage and account switching.
 
 - Weekly and five-hour usage for saved accounts in one compact panel.
 - Reset counts, refresh status, and account visibility controls.
-- Enable Switch, then select an account: quit Codex, switch, and reopen.
+- Enable Switch and select an account. HiCodex quits Codex if a window is open, switches accounts, then starts Codex.
 - Sign in, import/export JSON, and remove saved accounts.
 - English and Simplified Chinese interface.
 - Optional CPU/RAM display and taskbar centering with crash recovery.
@@ -17,7 +17,7 @@ A lightweight Windows taskbar utility for Codex usage and account switching.
 
 Download `HiCodex.exe` from [Releases](../../releases), quit any older HiCodex instance, and launch it. Hover over the taskbar meter to view accounts; right-click the meter for account management and preferences.
 
-See [release notes](docs/releases/v0.6.0.md) for version-specific changes.
+See the [0.7.0 release notes](docs/releases/v0.7.0.md).
 
 ## Interface and controls
 
@@ -29,24 +29,26 @@ See the current account's remaining usage and reset times, with optional CPU and
 
 ### Accounts panel
 
-Hover to compare saved accounts. Enable `Switch`, then select the target account. `Show / Hide` controls identity visibility; `Refresh` updates usage.
+Hover over the meter to compare accounts. Use the eye icon to reveal names and hover over a long name to scroll it. The refresh icon updates usage. Select `Switch`, then choose the target account.
 
-![Accounts panel with fictional data](assets/screenshots/accounts-0.6.0.png)
+Right-click the panel to choose Dark (default), Light, or System. You can also use **Preferences → Theme** on the taskbar meter.
+
+![Accounts panel with fictional data](assets/screenshots/accounts-0.7.0.png)
 
 ### Context menu
 
 Right-click the HiCodex taskbar meter for quick actions.
-
-![Context menu](assets/screenshots/menu-0.6.0.png)
 
 | Entry | Action |
 | --- | --- |
 | Refresh all | Refresh usage for all accounts |
 | Usage dashboard | Open usage details |
 | Accounts | Sign in, import/export JSON, remove accounts |
-| Preferences | Startup, CPU/RAM display, taskbar centering, language |
+| Preferences | Startup, CPU/RAM display, quota reset notifications, theme, taskbar centering, language |
 | About HiCodex | View app information |
 | Exit HiCodex | Quit HiCodex |
+
+Turn on **Preferences → Notify on quota reset (all accounts)** for Windows notifications. The default is off. HiCodex tracks 5h and weekly limits for the current and saved accounts while it runs. The first refresh records reset times. Later refreshes group confirmed resets into one notification, adding account numbers only when masked names match.
 
 ## Privacy and compatibility
 

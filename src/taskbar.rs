@@ -19,6 +19,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 const SETTINGS_KEY: &str = r"HKCU\Software\HiCodex";
 const CENTER_VALUE: &str = "CenterTaskbarIcons";
+const RESET_ALERTS_VALUE: &str = "NotifyOnQuotaReset";
 const ACRYLIC_VALUE: &str = "AcrylicTaskbar";
 const WCA_ACCENT_POLICY: i32 = 19;
 const ACCENT_DISABLED: i32 = 0;
@@ -244,6 +245,14 @@ pub fn preference_enabled() -> bool {
 
 pub fn set_preference(enabled: bool) -> Result<(), String> {
     set_preference_for(CENTER_VALUE, enabled)
+}
+
+pub fn reset_alerts_enabled() -> bool {
+    preference_enabled_for(RESET_ALERTS_VALUE)
+}
+
+pub fn set_reset_alerts(enabled: bool) -> Result<(), String> {
+    set_preference_for(RESET_ALERTS_VALUE, enabled)
 }
 
 pub fn set_acrylic_preference(enabled: bool) -> Result<(), String> {

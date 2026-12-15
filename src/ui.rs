@@ -1,7 +1,10 @@
+mod panel;
+
+use crate::panel_layout::ToolbarAction;
 use crate::quota::{QuotaWindow, UsageSnapshot};
 use crate::{
-    account_usage, accounts, diagnostics, panel_layout, rpc, startup, system_usage, taskbar,
-    widget_layout,
+    account_usage, accounts, diagnostics, panel_layout, reset_alerts, rpc, startup, system_usage,
+    taskbar, widget_layout,
 };
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
@@ -43,15 +46,15 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowExW, FindWindowW, GetClassNameW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetMessageW, GetWindow, GetWindowLongPtrW, GetWindowRect, IsWindowVisible,
     KillTimer, LoadCursorW, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TrackPopupMenu, TranslateMessage, UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW,
-    CW_USEDEFAULT, GWL_EXSTYLE, GW_HWNDPREV, HMENU, HWND_TOPMOST, IDC_ARROW, IDYES, LWA_ALPHA,
-    MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_ICONWARNING, MB_YESNO, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE,
-    SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    UpdateLayeredWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWL_EXSTYLE, GW_HWNDPREV, HMENU,
+    HWND_TOPMOST, IDC_ARROW, IDYES, MA_NOACTIVATE, MB_DEFBUTTON2, MB_ICONINFORMATION,
+    MB_ICONWARNING, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MSG,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, ULW_ALPHA, WM_APP, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WS_VISIBLE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IDNO, MB_DEFBUTTON3, MB_YESNOCANCEL};
 
@@ -66,6 +69,8 @@ const TIMER_SYSTEM_USAGE: usize = 5;
 const TIMER_ACCOUNT_FEEDBACK: usize = 6;
 const TIMER_LAYOUT_SETTLE: usize = 7;
 const TIMER_LAYOUT_UPDATE: usize = 8;
+const TIMER_RESET_ICON: usize = 9;
+const RESET_ICON_LIFETIME_MS: u32 = 60_000;
 const LAYOUT_MIN_INTERVAL_MS: u32 = 50;
 const ACCOUNT_FEEDBACK_MS: u32 = 8_000;
 const POSITION_INTERVAL_MS: u32 = 2_000;
@@ -83,6 +88,10 @@ const WM_MULTI_UPDATED: u32 = WM_APP + 4;
 
 const MENU_LANGUAGE_EN: i32 = 1018;
 const MENU_LANGUAGE_ZH: i32 = 1019;
+const MENU_THEME_DARK: i32 = 1021;
+const MENU_THEME_LIGHT: i32 = 1022;
+const MENU_THEME_SYSTEM: i32 = 1023;
+const MENU_RESET_ALERTS: i32 = 1020;
 const MENU_REFRESH: i32 = 1001;
 const MENU_OPEN_USAGE: i32 = 1002;
 const MENU_STARTUP: i32 = 1003;
@@ -105,7 +114,6 @@ const MENU_ACCOUNT_FIRST: i32 = 2000;
 static STATE: OnceLock<Arc<Mutex<AppState>>> = OnceLock::new();
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static FLYOUT_WINDOW: AtomicIsize = AtomicIsize::new(0);
-static FLYOUT_GLASS: AtomicBool = AtomicBool::new(false);
 static REFRESHING: AtomicBool = AtomicBool::new(false);
 static REFRESH_PENDING: AtomicBool = AtomicBool::new(false);
 static ACCOUNT_OPERATION: AtomicBool = AtomicBool::new(false);
@@ -122,11 +130,11 @@ static TASKBAR_CENTERED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_ACRYLIC: AtomicBool = AtomicBool::new(false);
 static SYSTEM_USAGE_ENABLED: AtomicBool = AtomicBool::new(false);
 static SWITCH_MODE: AtomicBool = AtomicBool::new(false);
-static ACCOUNT_VISIBLE: AtomicBool = AtomicBool::new(true);
-static ACCOUNT_BUTTON_PRESSED: AtomicBool = AtomicBool::new(false);
+static ACCOUNT_VISIBLE: AtomicBool = AtomicBool::new(false);
 static MULTI_REFRESHING: AtomicBool = AtomicBool::new(false);
 static MULTI_GENERATION: AtomicU64 = AtomicU64::new(0);
 static MULTI_LAST_REFRESH: Mutex<Option<Instant>> = Mutex::new(None);
+static RESET_ALERTS: Mutex<Option<reset_alerts::Tracker>> = Mutex::new(None);
 static ACCOUNT_SCROLL: AtomicUsize = AtomicUsize::new(0);
 static PANEL_ROWS: AtomicUsize = AtomicUsize::new(0);
 static ACCOUNT_STORAGE_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -213,6 +221,81 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+fn alerts_enabled() -> bool {
+    RESET_ALERTS.lock().is_ok_and(|alerts| alerts.is_some())
+}
+
+fn enable_alerts(enabled: bool) {
+    if let Ok(mut alerts) = RESET_ALERTS.lock() {
+        *alerts = enabled.then(reset_alerts::Tracker::default);
+    }
+}
+
+fn observe_usage(key: &str, usage: &UsageSnapshot, now: i64) {
+    if let Ok(mut alerts) = RESET_ALERTS.lock() {
+        if let Some(tracker) = alerts.as_mut() {
+            tracker.observe(key, usage, now);
+        }
+    }
+}
+
+unsafe fn clear_reset_icon(hwnd: HWND) {
+    if KillTimer(hwnd, TIMER_RESET_ICON) != 0 {
+        reset_alerts::remove(hwnd);
+    }
+}
+
+unsafe fn append_reset_alert_option(settings: HMENU, enabled: bool) {
+    AppendMenuW(
+        settings,
+        MF_STRING | if enabled { MF_CHECKED } else { 0 },
+        MENU_RESET_ALERTS as usize,
+        wide(crate::locale::text("Notify on quota reset (all accounts)")).as_ptr(),
+    );
+}
+
+unsafe fn toggle_reset_alerts(hwnd: HWND) {
+    let enabled = !alerts_enabled();
+    if taskbar::set_reset_alerts(enabled).is_err() {
+        MessageBoxW(
+            hwnd,
+            wide(crate::locale::text(
+                "Could not save notification preferences.",
+            ))
+            .as_ptr(),
+            wide("HiCodex").as_ptr(),
+            MB_ICONWARNING,
+        );
+        return;
+    }
+    enable_alerts(enabled);
+    if enabled {
+        trigger_refresh();
+        trigger_saved_refresh(true);
+    } else {
+        clear_reset_icon(hwnd);
+    }
+}
+
+unsafe fn show_reset_alerts(hwnd: HWND) {
+    // Batch all accounts checked in the same refresh into one notification.
+    if MULTI_REFRESHING.load(Ordering::Acquire) || REFRESHING.load(Ordering::Acquire) {
+        return;
+    }
+    let message = STATE.get().and_then(|state| {
+        let state = state.lock().ok()?;
+        let mut alerts = RESET_ALERTS.lock().ok()?;
+        alerts.as_mut()?.take_message(&state.saved_accounts)
+    });
+    if let Some(message) = message {
+        if reset_alerts::show(hwnd, &message)
+            && SetTimer(hwnd, TIMER_RESET_ICON, RESET_ICON_LIFETIME_MS, None) == 0
+        {
+            reset_alerts::remove(hwnd);
+        }
+    }
+}
+
 fn trigger_refresh() {
     if ACCOUNT_OPERATION.load(Ordering::Acquire) || REFRESHING.swap(true, Ordering::AcqRel) {
         REFRESH_PENDING.store(true, Ordering::Release);
@@ -224,7 +307,22 @@ fn trigger_refresh() {
             REFRESHING.store(false, Ordering::Release);
             return;
         };
+        let manager = alerts_enabled()
+            .then(accounts::AccountManager::current)
+            .and_then(Result::ok);
+        let key = manager
+            .as_ref()
+            .and_then(accounts::AccountManager::active_key);
         let result = rpc::fetch_usage_cancellable(&ACCOUNT_OPERATION);
+        // An external login may have changed the active workspace during the RPC.
+        let key = key.filter(|key| {
+            result.is_ok()
+                && manager
+                    .as_ref()
+                    .and_then(accounts::AccountManager::active_key)
+                    .as_ref()
+                    == Some(key)
+        });
         if ACCOUNT_OPERATION.load(Ordering::Acquire) {
             // The account worker is waiting for AUTH_GATE, so its completion
             // cannot consume this retry before we have recorded it.
@@ -233,9 +331,13 @@ fn trigger_refresh() {
             if let Ok(mut state) = state.lock() {
                 match result {
                     Ok(result) => {
+                        let now = now_unix();
+                        if let Some(key) = key {
+                            observe_usage(&key, &result.usage, now);
+                        }
                         state.usage = result.usage;
                         state.account = result.account;
-                        state.updated_at = Some(now_unix());
+                        state.updated_at = Some(now);
                         state.status = Status::Ready;
                     }
                     Err(error) => {
@@ -300,6 +402,11 @@ fn trigger_saved_refresh(force: bool) {
                 .collect();
             if let Some(mut state) = STATE.get().and_then(|state| state.lock().ok()) {
                 if MULTI_GENERATION.load(Ordering::Acquire) == generation {
+                    if let Ok(mut alerts) = RESET_ALERTS.lock() {
+                        if let Some(tracker) = alerts.as_mut() {
+                            tracker.reconcile(&list);
+                        }
+                    }
                     account_usage::reconcile(&mut state.saved_accounts, list);
                     state.saved_accounts_error = None;
                 }
@@ -334,8 +441,10 @@ fn trigger_saved_refresh(force: bool) {
                         row.refreshing = false;
                         match result {
                             Ok(result) => {
+                                let now = now_unix();
+                                observe_usage(&key, &result.usage, now);
                                 row.usage = Some(result.usage);
-                                row.updated_at = Some(now_unix());
+                                row.updated_at = Some(now);
                                 row.error = None;
                             }
                             Err(error) => {
@@ -706,7 +815,7 @@ fn quota_reset_compact(quota: Option<&QuotaWindow>) -> String {
     match seconds {
         0 => "now".to_owned(),
         1..=3_599 => format!("{}m", (seconds + 59) / 60),
-        3_600..=172_799 => format!("{}h", (seconds + 3_599) / 3_600),
+        3_600..=169_200 => format!("{}h", (seconds + 3_599) / 3_600),
         _ => format!("{}d", (seconds + 86_399) / 86_400),
     }
 }
@@ -1382,50 +1491,12 @@ unsafe fn refresh_taskbar_layout(hwnd: HWND, settle: bool) {
     }
 }
 
-fn format_reset(timestamp: i64) -> String {
-    if timestamp <= 0 {
-        return "Reset unavailable".to_owned();
+fn account_display(account: &rpc::AccountSummary, visible: bool) -> String {
+    match account.email.as_deref() {
+        Some(email) if visible => email.to_owned(),
+        Some(email) => accounts::masked_name(email),
+        None => "--".into(),
     }
-    let seconds = timestamp - now_unix();
-    if seconds <= 0 {
-        "Resets now".to_owned()
-    } else if seconds < 7_200 {
-        format!("Resets in {} min", (seconds + 59) / 60)
-    } else if seconds < 172_800 {
-        format!("Resets in {} hr", (seconds + 3_599) / 3_600)
-    } else {
-        format!("Resets in {} days", (seconds + 86_399) / 86_400)
-    }
-}
-
-fn format_updated(timestamp: Option<i64>) -> String {
-    let Some(timestamp) = timestamp else {
-        return "Updating…".to_owned();
-    };
-    let seconds = (now_unix() - timestamp).max(0);
-    if seconds < 60 {
-        "Updated just now".to_owned()
-    } else if seconds < 3_600 {
-        format!("Updated {}m ago", seconds / 60)
-    } else {
-        format!("Updated {}h ago", seconds / 3_600)
-    }
-}
-
-fn plan_badge(state: &AppState) -> String {
-    state
-        .account
-        .plan_type
-        .as_deref()
-        .map(|plan| {
-            let lower = plan.to_lowercase();
-            let mut chars = lower.chars();
-            match chars.next() {
-                Some(first) => first.to_uppercase().chain(chars).collect(),
-                None => "Codex".to_owned(),
-            }
-        })
-        .unwrap_or_else(|| "Codex".to_owned())
 }
 
 unsafe fn rounded_bar(dc: HDC, rect: RECT, color: u32, radius: i32) {
@@ -1448,53 +1519,9 @@ unsafe fn rounded_bar(dc: HDC, rect: RECT, color: u32, radius: i32) {
     DeleteObject(brush);
 }
 
-unsafe fn draw_progress(
-    dc: HDC,
-    left: i32,
-    top: i32,
-    right: i32,
-    quota: Option<&QuotaWindow>,
-    dpi: i32,
-) {
-    let height = (7 * dpi / 96).max(5);
-    let radius = height;
-    let track = RECT {
-        left,
-        top,
-        right,
-        bottom: top + height,
-    };
-    rounded_bar(dc, track, rgb(61, 67, 77), radius);
-
-    if let Some(quota) = quota {
-        let available = right - left;
-        let fill_width = (available * quota.remaining_percent() as i32 / 100).max(0);
-        if fill_width > 0 {
-            let fill = RECT {
-                left,
-                top,
-                right: left + fill_width,
-                bottom: top + height,
-            };
-            rounded_bar(dc, fill, color_for(Some(quota)), radius);
-        }
-    }
-}
-
-fn multi_panel() -> bool {
-    STATE
-        .get()
-        .and_then(|state| state.lock().ok())
-        .is_some_and(|state| {
-            !state.saved_accounts.is_empty() || state.saved_accounts_error.is_some()
-        })
-}
-
 unsafe fn draw_flyout(hwnd: HWND) {
-    if !multi_panel() {
-        draw_legacy_flyout(hwnd);
-        return;
-    }
+    use windows_sys::Win32::Graphics::Gdi::{BitBlt, CreateCompatibleBitmap, SRCCOPY};
+
     let snapshot = STATE
         .get()
         .and_then(|state| state.lock().ok())
@@ -1507,653 +1534,31 @@ unsafe fn draw_flyout(hwnd: HWND) {
     }
     let mut bounds: RECT = zeroed();
     GetClientRect(hwnd, &mut bounds);
-    paint_account_panel(dc, bounds, &snapshot, GetDpiForWindow(hwnd).max(96));
-    EndPaint(hwnd, &paint);
-}
-
-// The bundled toolbar SVGs use only absolute M/L/C commands, with spaced tokens.
-// Read the same SVG paths used by the HTML preview, preserving DPI-scaled vectors.
-unsafe fn paint_toolbar_svg(dc: HDC, svg: &str, x: i32, y: i32, dpi: u32, color: u32) {
-    use windows_sys::Win32::Graphics::Gdi::{
-        BeginPath, EndPath, LineTo, MoveToEx, PolyBezierTo, StrokePath,
-    };
-    let scale = dpi as f32 / 96.0;
-    let pen = CreatePen(
-        PS_SOLID,
-        (1.8 * 18.0 / 24.0 * scale).round().max(1.0) as i32,
-        color,
-    );
-    let old = SelectObject(dc, pen);
-    for path in svg.split("d=\"").skip(1) {
-        let mut tokens = path.split('"').next().unwrap_or("").split_whitespace();
-        BeginPath(dc);
-        while let Some(command) = tokens.next() {
-            let count = if command == "C" { 3 } else { 1 };
-            let mut points = [POINT { x: 0, y: 0 }; 3];
-            for point in points.iter_mut().take(count) {
-                let px = tokens
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.0);
-                let py = tokens
-                    .next()
-                    .and_then(|s| s.parse::<f32>().ok())
-                    .unwrap_or(0.0);
-                point.x = ((x as f32 + px * 18.0 / 24.0) * scale).round() as i32;
-                point.y = ((y as f32 + py * 18.0 / 24.0) * scale).round() as i32;
-            }
-            match command {
-                "M" => {
-                    MoveToEx(dc, points[0].x, points[0].y, null_mut());
-                }
-                "L" => {
-                    LineTo(dc, points[0].x, points[0].y);
-                }
-                "C" => {
-                    PolyBezierTo(dc, points.as_ptr(), 3);
-                }
-                _ => break,
-            }
-        }
-        EndPath(dc);
-        StrokePath(dc);
-    }
-    SelectObject(dc, old);
-    DeleteObject(pen);
-}
-
-unsafe fn paint_account_panel(dc: HDC, bounds: RECT, snapshot: &AppState, dpi: u32) {
-    let bg = CreateSolidBrush(rgb(32, 36, 44));
-    FillRect(dc, &bounds, bg);
-    DeleteObject(bg);
-    SetBkMode(dc, TRANSPARENT as i32);
-    let scale = |v: i32| v * dpi as i32 / 96;
-    let width = bounds.right * 96 / dpi as i32;
-    let height = bounds.bottom * 96 / dpi as i32;
-    let title = create_font(dpi, 18, FW_SEMIBOLD);
-    let body = create_font(dpi, 15, FW_SEMIBOLD);
-    let small = create_font(dpi, 13, FW_SEMIBOLD);
-    let number = create_font(dpi, 19, FW_SEMIBOLD);
-    let fg = rgb(231, 234, 240);
-    let muted = rgb(169, 179, 195);
-    let text =
-        |font: HFONT, color: u32, value: &str, x: i32, y: i32, w: i32, h: i32, right: bool| {
-            let mut r = RECT {
-                left: scale(x),
-                top: scale(y),
-                right: scale(x + w),
-                bottom: scale(y + h),
-            };
-            paint_text(
-                dc,
-                font,
-                color,
-                value,
-                &mut r,
-                DT_VCENTER
-                    | DT_SINGLELINE
-                    | DT_NOPREFIX
-                    | DT_END_ELLIPSIS
-                    | if right { DT_RIGHT } else { DT_LEFT },
-            );
-        };
-    text(title, fg, "HiCodex", 20, 12, 180, 28, false);
-    text(
-        small,
-        muted,
-        crate::locale::text("Accounts"),
-        20,
-        46,
-        220,
-        20,
-        false,
-    );
-    text(
-        small,
-        muted,
-        crate::locale::text("Week"),
-        width - 176,
-        46,
-        70,
-        20,
-        true,
-    );
-    text(
-        small,
-        muted,
-        crate::locale::text("5 hours"),
-        width - 90,
-        46,
-        70,
-        20,
-        true,
-    );
-    let count = snapshot.saved_accounts.len();
-    let visible_rows = PANEL_ROWS.load(Ordering::Acquire).min(count);
-    let offset =
-        panel_layout::scroll_offset(ACCOUNT_SCROLL.load(Ordering::Acquire), count, visible_rows);
-    for (index, row) in snapshot
-        .saved_accounts
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(visible_rows)
-    {
-        let y = panel_layout::ROW_TOP + (index - offset) as i32 * panel_layout::ROW_HEIGHT;
-        if row.active {
-            rounded_bar(
-                dc,
-                RECT {
-                    left: scale(12),
-                    top: scale(y),
-                    right: scale(width - 12),
-                    bottom: scale(y + panel_layout::ROW_HEIGHT - 2),
-                },
-                rgb(43, 51, 61),
-                scale(7),
-            );
-        }
-        let label = if ACCOUNT_VISIBLE.load(Ordering::Acquire) {
-            if row.account.alias.is_empty() {
-                row.account.email.clone()
-            } else {
-                row.account.alias.clone()
-            }
-        } else {
-            format!("Account {}", index + 1)
-        };
-        text(
-            body,
-            if row.active { rgb(164, 223, 187) } else { fg },
-            &label,
-            20,
-            y + 6,
-            width - 210,
-            23,
-            false,
-        );
-        let usage = if row.active {
-            Some(&snapshot.usage)
-        } else {
-            row.usage.as_ref()
-        };
-        let failed =
-            row.error.is_some() || (row.active && matches!(snapshot.status, Status::Error(_)));
-        let status = if failed {
-            crate::locale::text("Failed").to_owned()
-        } else if row.refreshing {
-            crate::locale::text("Refreshing...").to_owned()
-        } else {
-            let updated = if row.active {
-                snapshot.updated_at
-            } else {
-                row.updated_at
-            };
-            match updated {
-                Some(at) if now_unix().saturating_sub(at) < 60 => {
-                    crate::locale::text("Just now").into()
-                }
-                Some(at) => format!("{}m ago", now_unix().saturating_sub(at) / 60),
-                None => "-".into(),
-            }
-        };
-        let credits = usage
-            .and_then(|u| u.reset_credits)
-            .map(|n| format!("Reset x{n}"))
-            .unwrap_or_else(|| "Reset -".into());
-        text(small, muted, &credits, 20, y + 32, 68, 20, false);
-        text(small, muted, &status, 96, y + 32, width - 286, 20, false);
-        for (x, window) in [
-            (width - 176, usage.and_then(|u| u.weekly.as_ref())),
-            (width - 90, usage.and_then(|u| u.five_hour.as_ref())),
-        ] {
-            let value = window
-                .map(|q| format!("{}%", q.remaining_percent()))
-                .unwrap_or_else(|| "-".into());
-            text(
-                number,
-                if failed { muted } else { color_for(window) },
-                &value,
-                x,
-                y + 5,
-                70,
-                25,
-                true,
-            );
-            let reset = if window.is_some() {
-                quota_reset_compact(window)
-            } else {
-                "-".into()
-            };
-            text(small, muted, &reset, x, y + 32, 70, 20, true);
-        }
-    }
-    if count == 0 {
-        text(
-            small,
-            muted,
-            crate::locale::text("No saved accounts"),
-            20,
-            76,
-            width - 40,
-            22,
-            false,
-        );
-    }
-    let footer = height - 44;
-    let line = CreateSolidBrush(rgb(53, 59, 69));
-    FillRect(
-        dc,
-        &RECT {
-            left: scale(20),
-            top: scale(footer),
-            right: scale(width - 20),
-            bottom: scale(footer + 1),
-        },
-        line,
-    );
-    DeleteObject(line);
-    let switching = SWITCH_MODE.load(Ordering::Acquire);
-    let switch_color = if switching { rgb(164, 223, 187) } else { muted };
-    paint_toolbar_svg(
-        dc,
-        include_str!("../assets/icons/toolbar-switch.svg"),
-        20,
-        footer + 13,
-        dpi,
-        switch_color,
-    );
-    text(
-        body,
-        switch_color,
-        snapshot
-            .account_feedback
-            .as_deref()
-            .unwrap_or_else(|| crate::locale::text(if switching { "Cancel" } else { "Switch" })),
-        44,
-        footer + 8,
-        90,
-        28,
-        false,
-    );
-    let visible = ACCOUNT_VISIBLE.load(Ordering::Acquire);
-    paint_toolbar_svg(
-        dc,
-        if visible {
-            include_str!("../assets/icons/toolbar-visibility.svg")
-        } else {
-            include_str!("../assets/icons/toolbar-visibility-off.svg")
-        },
-        146,
-        footer + 13,
-        dpi,
-        muted,
-    );
-    text(
-        body,
-        muted,
-        crate::locale::text(if visible { "Hide" } else { "Show" }),
-        170,
-        footer + 8,
-        62,
-        28,
-        false,
-    );
-    let refresh_label = crate::locale::text(if MULTI_REFRESHING.load(Ordering::Acquire) {
-        "Refreshing..."
-    } else {
-        "Refresh"
-    });
-    let refresh_width = (text_width(dc, body, refresh_label) * 96 + dpi as i32 - 1) / dpi as i32;
-    paint_toolbar_svg(
-        dc,
-        include_str!("../assets/icons/toolbar-refresh.svg"),
-        width - 20 - refresh_width - 24,
-        footer + 13,
-        dpi,
-        muted,
-    );
-    text(
-        body,
-        muted,
-        refresh_label,
-        width - 20 - refresh_width,
-        footer + 8,
-        refresh_width,
-        28,
-        true,
-    );
-
-    for font in [title, body, small, number] {
-        DeleteObject(font);
-    }
-}
-
-unsafe fn draw_legacy_flyout(hwnd: HWND) {
-    let mut paint: PAINTSTRUCT = zeroed();
-    let dc = BeginPaint(hwnd, &mut paint);
-    if dc == 0 {
-        return;
-    }
-
-    let mut bounds: RECT = zeroed();
-    GetClientRect(hwnd, &mut bounds);
-    let glass = FLYOUT_GLASS.load(Ordering::Acquire);
-    let background = if glass { rgb(0, 0, 0) } else { rgb(28, 32, 39) };
-    let background_brush = CreateSolidBrush(background);
-    FillRect(dc, &bounds, background_brush);
-    DeleteObject(background_brush);
-    SetBkMode(dc, TRANSPARENT as i32);
-
     let dpi = GetDpiForWindow(hwnd).max(96);
-    let scale = |value: i32| (value * dpi as i32 / 96).max(1);
-    let title_font = create_font(dpi, 16, FW_SEMIBOLD);
-    let section_font = create_font(dpi, 14, FW_NORMAL);
-    let value_font = create_font(dpi, 16, FW_SEMIBOLD);
-    let secondary_font = create_font(dpi, 14, FW_NORMAL);
-    let reset_font = create_font(dpi, 14, FW_NORMAL);
-    let snapshot = STATE
-        .get()
-        .and_then(|state| state.lock().ok())
-        .map(|state| state.clone())
-        .unwrap_or_default();
-
-    let left = scale(18);
-    let right = bounds.right - scale(18);
-    let title_color = rgb(245, 247, 250);
-    let muted = rgb(154, 163, 176);
-    let section = rgb(174, 183, 196);
-    let body = rgb(220, 225, 232);
-    let common = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
-
-    let mut title_rect = RECT {
-        left,
-        top: scale(11),
-        right,
-        bottom: scale(37),
-    };
-    paint_text(
-        dc,
-        title_font,
-        title_color,
-        "HiCodex",
-        &mut title_rect,
-        common,
-    );
-
-    let updated = match &snapshot.status {
-        Status::Error(_) => "Update failed".to_owned(),
-        _ => format_updated(snapshot.updated_at),
-    };
-    let mut updated_rect = RECT {
-        left: scale(130),
-        top: scale(12),
-        right,
-        bottom: scale(36),
-    };
-    paint_text(
-        dc,
-        secondary_font,
-        muted,
-        &updated,
-        &mut updated_rect,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-
-    let mut week_section = RECT {
-        left,
-        top: scale(42),
-        right,
-        bottom: scale(62),
-    };
-    paint_text(dc, section_font, section, "Week", &mut week_section, common);
-    let week_value = snapshot
-        .usage
-        .weekly
-        .as_ref()
-        .map(|quota| format!("{}%", quota.remaining_percent()))
-        .unwrap_or_else(|| "--".to_owned());
-    let mut week_value_rect = RECT {
-        left,
-        top: scale(60),
-        right: scale(175),
-        bottom: scale(84),
-    };
-    paint_text(
-        dc,
-        value_font,
-        color_for(snapshot.usage.weekly.as_ref()),
-        &week_value,
-        &mut week_value_rect,
-        common,
-    );
-    let week_reset = snapshot
-        .usage
-        .weekly
-        .as_ref()
-        .map(|quota| format_reset(quota.resets_at))
-        .unwrap_or_else(|| "Not available".to_owned());
-    let mut week_reset_rect = RECT {
-        left: scale(150),
-        top: scale(61),
-        right,
-        bottom: scale(88),
-    };
-    paint_text(
-        dc,
-        reset_font,
-        muted,
-        &week_reset,
-        &mut week_reset_rect,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-    draw_progress(
-        dc,
-        left,
-        scale(88),
-        right,
-        snapshot.usage.weekly.as_ref(),
-        dpi as i32,
-    );
-
-    let mut hour_section = RECT {
-        left,
-        top: scale(104),
-        right,
-        bottom: scale(124),
-    };
-    paint_text(
-        dc,
-        section_font,
-        section,
-        "5-Hour",
-        &mut hour_section,
-        common,
-    );
-    let hour_value = snapshot
-        .usage
-        .five_hour
-        .as_ref()
-        .map(|quota| format!("{}%", quota.remaining_percent()))
-        .unwrap_or_else(|| "--".to_owned());
-    let mut hour_value_rect = RECT {
-        left,
-        top: scale(122),
-        right: scale(175),
-        bottom: scale(146),
-    };
-    paint_text(
-        dc,
-        value_font,
-        color_for(snapshot.usage.five_hour.as_ref()),
-        &hour_value,
-        &mut hour_value_rect,
-        common,
-    );
-    let hour_reset = snapshot
-        .usage
-        .five_hour
-        .as_ref()
-        .map(|quota| format_reset(quota.resets_at))
-        .unwrap_or_else(|| "Not available".to_owned());
-    let mut hour_reset_rect = RECT {
-        left: scale(150),
-        top: scale(123),
-        right,
-        bottom: scale(145),
-    };
-    paint_text(
-        dc,
-        reset_font,
-        muted,
-        &hour_reset,
-        &mut hour_reset_rect,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-    draw_progress(
-        dc,
-        left,
-        scale(150),
-        right,
-        snapshot.usage.five_hour.as_ref(),
-        dpi as i32,
-    );
-
-    let (footer, reset_badge) = if let Some(message) = &snapshot.account_feedback {
-        (message.clone(), String::new())
+    // Compose the entire flyout before presenting it, including on hover.
+    let buffer = CreateCompatibleDC(dc);
+    let bitmap = CreateCompatibleBitmap(dc, bounds.right, bounds.bottom);
+    if buffer != 0 && bitmap != 0 {
+        let old = SelectObject(buffer, bitmap);
+        panel::paint(buffer, bounds, &snapshot, dpi);
+        BitBlt(dc, 0, 0, bounds.right, bounds.bottom, buffer, 0, 0, SRCCOPY);
+        SelectObject(buffer, old);
     } else {
-        match &snapshot.status {
-            Status::Error(error) => (error.clone(), String::new()),
-            _ => (
-                plan_badge(&snapshot),
-                snapshot
-                    .usage
-                    .reset_credits
-                    .map(|count| format!("Reset x{count}"))
-                    .unwrap_or_default(),
-            ),
-        }
-    };
-    let mut footer_rect = RECT {
-        left,
-        top: scale(162),
-        right: if snapshot.account_feedback.is_some() {
-            right
-        } else {
-            scale(150)
-        },
-        bottom: scale(181),
-    };
-    paint_text(dc, secondary_font, body, &footer, &mut footer_rect, common);
-    let mut reset_badge_rect = RECT {
-        left: scale(150),
-        top: scale(162),
-        right,
-        bottom: scale(181),
-    };
-    paint_text(
-        dc,
-        secondary_font,
-        body,
-        &reset_badge,
-        &mut reset_badge_rect,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-    );
-
-    let account_label = if matches!(snapshot.status, Status::Error(_)) {
-        "Last account"
-    } else {
-        "Account"
-    };
-    let visible = ACCOUNT_VISIBLE.load(Ordering::Acquire);
-    let account_text = format!(
-        "{account_label}: {}",
-        account_display(&snapshot.account, visible)
-    );
-    let mut account_rect = RECT {
-        left,
-        top: scale(184),
-        right: right - scale(32),
-        bottom: scale(205),
-    };
-    paint_text(
-        dc,
-        secondary_font,
-        muted,
-        &account_text,
-        &mut account_rect,
-        common,
-    );
-
-    let button = account_button_rect(hwnd);
-    let pen = CreatePen(PS_SOLID, scale(1), muted);
-    let previous_pen = SelectObject(dc, pen);
-    let previous_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    // Keep these paths in sync with assets/icons/eye-{open,closed}.svg.
-    let point = |x, y| POINT {
-        x: button.left + scale(x),
-        y: button.top + scale(y),
-    };
-    if visible {
-        let outline = [
-            point(4, 12),
-            point(9, 5),
-            point(17, 5),
-            point(22, 12),
-            point(17, 19),
-            point(9, 19),
-            point(4, 12),
-        ];
-        windows_sys::Win32::Graphics::Gdi::PolyBezier(dc, outline.as_ptr(), outline.len() as u32);
-        windows_sys::Win32::Graphics::Gdi::Ellipse(
-            dc,
-            button.left + scale(10),
-            button.top + scale(9),
-            button.left + scale(16),
-            button.top + scale(15),
-        );
-    } else {
-        let eyelid = [point(4, 10), point(9, 17), point(17, 17), point(22, 10)];
-        windows_sys::Win32::Graphics::Gdi::PolyBezier(dc, eyelid.as_ptr(), eyelid.len() as u32);
-        for (start, end) in [
-            (point(7, 13), point(5, 16)),
-            (point(13, 15), point(13, 19)),
-            (point(19, 13), point(21, 16)),
-        ] {
-            windows_sys::Win32::Graphics::Gdi::MoveToEx(dc, start.x, start.y, null_mut());
-            windows_sys::Win32::Graphics::Gdi::LineTo(dc, end.x, end.y);
-        }
+        panel::paint(dc, bounds, &snapshot, dpi);
     }
-    SelectObject(dc, previous_brush);
-    SelectObject(dc, previous_pen);
-    DeleteObject(pen);
-
-    let border_pen = CreatePen(PS_SOLID, 1, rgb(73, 79, 89));
-    let old_pen = SelectObject(dc, border_pen);
-    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    RoundRect(
-        dc,
-        1,
-        1,
-        bounds.right - 2,
-        bounds.bottom - 2,
-        scale(24),
-        scale(24),
-    );
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    DeleteObject(border_pen);
-
-    DeleteObject(title_font);
-    DeleteObject(section_font);
-    DeleteObject(value_font);
-    DeleteObject(secondary_font);
-    DeleteObject(reset_font);
+    if bitmap != 0 {
+        DeleteObject(bitmap);
+    }
+    if buffer != 0 {
+        DeleteDC(buffer);
+    }
     EndPaint(hwnd, &paint);
 }
 
-unsafe fn apply_flyout_glass(hwnd: HWND) -> bool {
-    let dark_mode: i32 = 1;
+unsafe fn apply_flyout_appearance(hwnd: HWND) {
+    let dark = panel::preferred_dark_mode();
+    panel::set_dark_mode(dark);
+    let dark_mode = i32::from(dark);
     DwmSetWindowAttribute(
         hwnd,
         DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -2168,14 +1573,7 @@ unsafe fn apply_flyout_glass(hwnd: HWND) -> bool {
         &corner as *const _ as *const c_void,
         size_of_val(&corner) as u32,
     );
-
-    SetWindowLongPtrW(
-        hwnd,
-        GWL_EXSTYLE,
-        (WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) as isize,
-    );
-    SetLayeredWindowAttributes(hwnd, 0, 252, LWA_ALPHA);
-    false
+    InvalidateRect(hwnd, null(), 0);
 }
 
 unsafe fn apply_flyout_region(hwnd: HWND, width: i32, height: i32, dpi: i32) {
@@ -2199,34 +1597,7 @@ unsafe fn position_flyout(widget: HWND, flyout: HWND) {
     }
 
     let dpi = GetDpiForWindow(widget).max(96) as i32;
-    let multi = multi_panel();
-    let mut width = if multi { panel_layout::WIDTH } else { 320 } * dpi / 96;
-    if !multi
-        && (ACCOUNT_VISIBLE.load(Ordering::Acquire)
-            || STATE
-                .get()
-                .and_then(|state| state.lock().ok())
-                .is_some_and(|state| state.account_feedback.is_some()))
-    {
-        if let Some(state) = STATE.get().and_then(|state| state.lock().ok()) {
-            let account_text = format!(
-                "Last account: {}",
-                account_display(&state.account, ACCOUNT_VISIBLE.load(Ordering::Acquire))
-            );
-            let text = wide(state.account_feedback.as_deref().unwrap_or(&account_text));
-            let dc = GetDC(widget);
-            let font = create_font(dpi as u32, 14, FW_NORMAL);
-            let old_font = SelectObject(dc, font);
-            let mut size: SIZE = zeroed();
-            if GetTextExtentPoint32W(dc, text.as_ptr(), (text.len() - 1) as i32, &mut size) != 0 {
-                width = width.max(size.cx + 76 * dpi / 96);
-            }
-            SelectObject(dc, old_font);
-            DeleteObject(font);
-            ReleaseDC(widget, dc);
-        }
-    }
-    let mut height = 214 * dpi / 96;
+    let mut width = panel_layout::WIDTH * dpi / 96;
     let gap = (9 * dpi / 96).max(6);
 
     let monitor = MonitorFromWindow(widget, MONITOR_DEFAULTTONEAREST);
@@ -2237,15 +1608,13 @@ unsafe fn position_flyout(widget: HWND, flyout: HWND) {
     }
 
     let work = monitor_info.rcWork;
-    if multi {
-        let count = STATE
-            .get()
-            .and_then(|state| state.lock().ok())
-            .map_or(0, |state| state.saved_accounts.len());
-        let visible = panel_layout::visible_rows(count, (work.bottom - work.top) * 96 / dpi - 18);
-        PANEL_ROWS.store(visible, Ordering::Release);
-        height = panel_layout::height(visible) * dpi / 96;
-    }
+    let count = STATE
+        .get()
+        .and_then(|state| state.lock().ok())
+        .map_or(1, |state| state.saved_accounts.len().max(1));
+    let visible = panel_layout::visible_rows(count, (work.bottom - work.top) * 96 / dpi - 18);
+    PANEL_ROWS.store(visible, Ordering::Release);
+    let mut height = panel_layout::height(visible) * dpi / 96;
     height = height.min(work.bottom - work.top);
     width = width.min(work.right - work.left);
     let max_x = (work.right - width).max(work.left);
@@ -2274,6 +1643,7 @@ unsafe fn show_flyout(widget: HWND) {
     if flyout == 0 {
         return;
     }
+    panel::clear_hover(flyout);
     trigger_saved_refresh(false);
     KillTimer(widget, TIMER_HIDE_FLYOUT);
     position_flyout(widget, flyout);
@@ -2308,6 +1678,9 @@ unsafe fn point_inside_window(point: POINT, hwnd: HWND) -> bool {
 }
 
 unsafe fn hide_flyout_if_outside() {
+    if THEME_MENU_OPEN.load(Ordering::Acquire) {
+        return;
+    }
     let widget = WINDOW.load(Ordering::Acquire);
     if widget != 0 {
         KillTimer(widget, TIMER_HIDE_FLYOUT);
@@ -2408,6 +1781,69 @@ unsafe fn show_about(hwnd: HWND) {
     }
 }
 
+static THEME_MENU_OPEN: AtomicBool = AtomicBool::new(false);
+unsafe fn theme_menu() -> HMENU {
+    let themes = CreatePopupMenu();
+    if themes != 0 {
+        let selected = panel::theme();
+        for (id, label) in [
+            (MENU_THEME_DARK, "Dark"),
+            (MENU_THEME_LIGHT, "Light"),
+            (MENU_THEME_SYSTEM, "System"),
+        ] {
+            let flags = if selected == id { MF_CHECKED } else { 0 };
+            AppendMenuW(
+                themes,
+                MF_STRING | flags,
+                id as usize,
+                wide(crate::locale::text(label)).as_ptr(),
+            );
+        }
+    }
+    themes
+}
+
+unsafe fn change_theme(owner: HWND, theme: i32) {
+    if !panel::save_theme(theme) {
+        MessageBoxW(
+            owner,
+            wide(crate::locale::text("Could not save theme.")).as_ptr(),
+            wide("HiCodex").as_ptr(),
+            MB_ICONWARNING,
+        );
+        return;
+    }
+    let flyout = FLYOUT_WINDOW.load(Ordering::Acquire);
+    if flyout != 0 {
+        apply_flyout_appearance(flyout);
+    }
+}
+
+unsafe fn show_theme_menu(hwnd: HWND) {
+    let menu = theme_menu();
+    if menu == 0 {
+        return;
+    }
+    let mut cursor: POINT = zeroed();
+    GetCursorPos(&mut cursor);
+    panel::clear_hover(hwnd);
+    THEME_MENU_OPEN.store(true, Ordering::Release);
+    let selected = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        cursor.x,
+        cursor.y,
+        0,
+        hwnd,
+        null(),
+    ) as i32;
+    DestroyMenu(menu);
+    if selected != 0 {
+        change_theme(hwnd, selected);
+    }
+    THEME_MENU_OPEN.store(false, Ordering::Release);
+}
+
 unsafe fn show_context_menu(hwnd: HWND) {
     let flyout = FLYOUT_WINDOW.load(Ordering::Acquire);
     if flyout != 0 {
@@ -2457,6 +1893,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
             MENU_SYSTEM_USAGE as usize,
             system_usage_label.as_ptr(),
         );
+        append_reset_alert_option(settings, alerts_enabled());
         AppendMenuW(
             settings,
             MF_STRING
@@ -2468,6 +1905,15 @@ unsafe fn show_context_menu(hwnd: HWND) {
             MENU_CENTER_TASKBAR as usize,
             center_taskbar_label.as_ptr(),
         );
+        let themes = theme_menu();
+        if themes != 0 {
+            AppendMenuW(
+                settings,
+                MF_POPUP,
+                themes as usize,
+                wide(crate::locale::text("Theme")).as_ptr(),
+            );
+        }
         let languages = CreatePopupMenu();
         if languages != 0 {
             for (id, label, checked) in [
@@ -2588,6 +2034,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
         MENU_STARTUP => {
             let _ = startup::set_enabled(!startup::is_enabled());
         }
+        theme @ (MENU_THEME_DARK | MENU_THEME_LIGHT | MENU_THEME_SYSTEM) => change_theme(hwnd,theme),
+        MENU_RESET_ALERTS => toggle_reset_alerts(hwnd),
         MENU_CENTER_TASKBAR => {
             let enabled = !TASKBAR_CENTERED.load(Ordering::Acquire);
             if enabled && !taskbar::native_centering_available() {
@@ -2666,6 +2114,7 @@ unsafe extern "system" fn widget_window_proc(
             0
         }
         WM_MULTI_UPDATED => {
+            show_reset_alerts(hwnd);
             let flyout = FLYOUT_WINDOW.load(Ordering::Acquire);
             if flyout != 0 {
                 if IsWindowVisible(flyout) != 0 {
@@ -2741,6 +2190,10 @@ unsafe extern "system" fn widget_window_proc(
             trigger_saved_refresh(false);
             0
         }
+        WM_TIMER if wparam == TIMER_RESET_ICON => {
+            clear_reset_icon(hwnd);
+            0
+        }
         WM_TIMER if wparam == TIMER_SYSTEM_USAGE => {
             refresh_system_usage(hwnd);
             0
@@ -2772,6 +2225,13 @@ unsafe extern "system" fn widget_window_proc(
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_DPICHANGED => {
             taskbar::invalidate_measurement();
             position_widget(hwnd);
+            let flyout = FLYOUT_WINDOW.load(Ordering::Acquire);
+            if flyout != 0 {
+                apply_flyout_appearance(flyout);
+                if IsWindowVisible(flyout) != 0 {
+                    position_flyout(hwnd, flyout);
+                }
+            }
             InvalidateRect(hwnd, null(), 0);
             update_taskbar_centering(hwnd);
             if TASKBAR_ACRYLIC.load(Ordering::Acquire) {
@@ -2780,6 +2240,7 @@ unsafe extern "system" fn widget_window_proc(
             0
         }
         WM_REFRESHED => {
+            show_reset_alerts(hwnd);
             InvalidateRect(hwnd, null(), 1);
             let flyout = FLYOUT_WINDOW.load(Ordering::Acquire);
             if flyout != 0 && IsWindowVisible(flyout) != 0 {
@@ -2796,6 +2257,10 @@ unsafe extern "system" fn widget_window_proc(
             0
         }
         WM_ACCOUNT_DONE => {
+            KillTimer(hwnd, TIMER_ACCOUNT_FEEDBACK);
+            if let Some(mut state) = STATE.get().and_then(|s| s.lock().ok()) {
+                state.account_feedback = None;
+            }
             if wparam != 0 {
                 if let Some(state) = STATE.get() {
                     if let Ok(mut state) = state.lock() {
@@ -2814,7 +2279,6 @@ unsafe extern "system" fn widget_window_proc(
             }
             ACCOUNT_OPERATION.store(false, Ordering::Release);
             // Keep the current panel until the refresh reconciles saved accounts.
-            // Clearing here briefly selected the obsolete single-account flyout.
             let notice = ACCOUNT_NOTICE
                 .lock()
                 .ok()
@@ -2853,6 +2317,7 @@ unsafe extern "system" fn widget_window_proc(
             0
         }
         WM_DESTROY => {
+            clear_reset_icon(hwnd);
             ACCOUNT_OPERATION.store(true, Ordering::Release);
             ACCOUNT_LOGIN_CANCEL.store(true, Ordering::Release);
             taskbar::stop_layout_watch();
@@ -2869,47 +2334,51 @@ unsafe extern "system" fn widget_window_proc(
     }
 }
 
-fn account_display(account: &rpc::AccountSummary, visible: bool) -> &str {
-    if visible {
-        account.email.as_deref().unwrap_or("--")
-    } else {
-        "*****"
+#[derive(PartialEq, Eq)]
+enum PanelAction {
+    Toolbar(ToolbarAction),
+    Select(String),
+}
+
+thread_local! {
+    static PRESSED: std::cell::RefCell<Option<PanelAction>> = const { std::cell::RefCell::new(None) };
+}
+
+fn panel_action(hit: Option<panel::Hit>) -> Option<PanelAction> {
+    let busy = ACCOUNT_OPERATION.load(Ordering::Acquire);
+    match hit? {
+        panel::Hit::Toolbar(action) => {
+            if action == ToolbarAction::Switch {
+                let state = STATE.get()?.lock().ok()?;
+                if busy || !state.saved_accounts.iter().any(|row| !row.active) {
+                    return None;
+                }
+            }
+            Some(PanelAction::Toolbar(action))
+        }
+        panel::Hit::Row(index, _) => {
+            if busy || !SWITCH_MODE.load(Ordering::Acquire) {
+                return None;
+            }
+            let state = STATE.get()?.lock().ok()?;
+            let row = state.saved_accounts.get(index)?;
+            (!row.active).then(|| PanelAction::Select(row.account.key.clone()))
+        }
     }
 }
 
-unsafe fn account_button_rect(hwnd: HWND) -> RECT {
-    let mut bounds: RECT = zeroed();
-    GetClientRect(hwnd, &mut bounds);
+unsafe fn flyout_hit(hwnd: HWND, x: i32, y: i32) -> Option<panel::Hit> {
     let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-    RECT {
-        left: if multi_panel() {
-            140 * dpi / 96
-        } else {
-            bounds.right - 44 * dpi / 96
-        },
-        top: if multi_panel() {
-            bounds.bottom - 35 * dpi / 96
-        } else {
-            183 * dpi / 96
-        },
-        right: if multi_panel() {
-            232 * dpi / 96
-        } else {
-            bounds.right - 18 * dpi / 96
-        },
-        bottom: if multi_panel() {
-            bounds.bottom - 7 * dpi / 96
-        } else {
-            207 * dpi / 96
-        },
-    }
+    let count = STATE.get()?.lock().ok()?.saved_accounts.len().max(1);
+    panel::hit_test(x * 96 / dpi, y * 96 / dpi, count)
 }
 
-unsafe fn account_button_hit(hwnd: HWND, lparam: LPARAM) -> bool {
-    let x = lparam as u16 as i16 as i32;
-    let y = (lparam >> 16) as u16 as i16 as i32;
-    let rect = account_button_rect(hwnd);
-    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+unsafe fn mouse_hit(hwnd: HWND, lparam: LPARAM) -> Option<panel::Hit> {
+    flyout_hit(
+        hwnd,
+        lparam as u16 as i16 as i32,
+        (lparam >> 16) as u16 as i16 as i32,
+    )
 }
 
 unsafe extern "system" fn flyout_window_proc(
@@ -2920,85 +2389,42 @@ unsafe extern "system" fn flyout_window_proc(
 ) -> LRESULT {
     match message {
         windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONDOWN => {
-            if account_button_hit(hwnd, lparam) {
-                ACCOUNT_BUTTON_PRESSED.store(true, Ordering::Release);
+            if let Some(action) = panel_action(mouse_hit(hwnd, lparam)) {
+                PRESSED.set(Some(action));
                 SetCapture(hwnd);
             }
             0
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP => {
-            let pressed = ACCOUNT_BUTTON_PRESSED.swap(false, Ordering::AcqRel);
-            if pressed {
-                ReleaseCapture();
-                if account_button_hit(hwnd, lparam) {
+            let Some(pressed) = PRESSED.take() else {
+                return 0;
+            };
+            ReleaseCapture();
+            // Recheck the account key in case a refresh reordered the rows.
+            if panel_action(mouse_hit(hwnd, lparam)).as_ref() != Some(&pressed) {
+                return 0;
+            }
+            match pressed {
+                PanelAction::Toolbar(ToolbarAction::Visibility) => {
                     ACCOUNT_VISIBLE.fetch_xor(true, Ordering::AcqRel);
-                    position_flyout(WINDOW.load(Ordering::Acquire), hwnd);
-                    InvalidateRect(hwnd, null(), 1);
                 }
-            } else if multi_panel() {
-                let dpi = GetDpiForWindow(hwnd).max(96) as i32;
-                let x = (lparam as u16 as i16 as i32) * 96 / dpi;
-                let y = ((lparam >> 16) as u16 as i16 as i32) * 96 / dpi;
-                let mut bounds: RECT = zeroed();
-                GetClientRect(hwnd, &mut bounds);
-                let width = bounds.right * 96 / dpi;
-                let height = bounds.bottom * 96 / dpi;
-                if (16..124).contains(&x) && (height - 36..height - 4).contains(&y) {
-                    if !ACCOUNT_OPERATION.load(Ordering::Acquire) {
-                        SWITCH_MODE.fetch_xor(true, Ordering::AcqRel);
-                    }
-                } else if (width - 144..width - 12).contains(&x)
-                    && (height - 36..height - 4).contains(&y)
-                {
+                PanelAction::Toolbar(ToolbarAction::Refresh) => {
                     trigger_saved_refresh(true);
                     trigger_refresh();
-                } else {
-                    let count = STATE
-                        .get()
-                        .and_then(|state| state.lock().ok())
-                        .map_or(0, |state| state.saved_accounts.len());
-                    let visible = PANEL_ROWS.load(Ordering::Acquire);
-                    let offset = panel_layout::scroll_offset(
-                        ACCOUNT_SCROLL.load(Ordering::Acquire),
-                        count,
-                        visible,
-                    );
-                    if let Some(index) = panel_layout::row_at(y, offset, count, visible) {
-                        let target =
-                            STATE
-                                .get()
-                                .and_then(|state| state.lock().ok())
-                                .and_then(|state| {
-                                    state
-                                        .saved_accounts
-                                        .get(index)
-                                        .filter(|r| !r.active)
-                                        .map(|r| {
-                                            (
-                                                r.account.key.clone(),
-                                                account_usage::display_label(
-                                                    r,
-                                                    index,
-                                                    ACCOUNT_VISIBLE.load(Ordering::Acquire),
-                                                ),
-                                            )
-                                        })
-                                });
-                        if let Some((key, _label)) = target {
-                            if !ACCOUNT_OPERATION.load(Ordering::Acquire)
-                                && SWITCH_MODE.swap(false, Ordering::AcqRel)
-                            {
-                                begin_account_action(AccountAction::Switch(key));
-                            }
-                        }
-                    }
                 }
-                InvalidateRect(hwnd, null(), 1);
+                PanelAction::Toolbar(ToolbarAction::Switch) => {
+                    SWITCH_MODE.fetch_xor(true, Ordering::AcqRel);
+                }
+                PanelAction::Select(key) => {
+                    SWITCH_MODE.store(false, Ordering::Release);
+                    begin_account_action(AccountAction::Switch(key));
+                }
             }
+            InvalidateRect(hwnd, null(), 0);
             0
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
-            ACCOUNT_BUTTON_PRESSED.store(false, Ordering::Release);
+            PRESSED.take();
             0
         }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL => {
@@ -3017,6 +2443,7 @@ unsafe extern "system" fn flyout_window_proc(
                 panel_layout::scroll_offset(next, count, visible),
                 Ordering::Release,
             );
+            panel::clear_hover(hwnd);
             InvalidateRect(hwnd, null(), 1);
             0
         }
@@ -3024,12 +2451,7 @@ unsafe extern "system" fn flyout_window_proc(
             let mut point: POINT = zeroed();
             GetCursorPos(&mut point);
             windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point);
-            let rect = account_button_rect(hwnd);
-            if point.x >= rect.left
-                && point.x < rect.right
-                && point.y >= rect.top
-                && point.y < rect.bottom
-            {
+            if panel_action(flyout_hit(hwnd, point.x, point.y)).is_some() {
                 windows_sys::Win32::UI::WindowsAndMessaging::SetCursor(LoadCursorW(
                     0,
                     windows_sys::Win32::UI::WindowsAndMessaging::IDC_HAND,
@@ -3041,16 +2463,31 @@ unsafe extern "system" fn flyout_window_proc(
         }
         WM_PAINT => {
             draw_flyout(hwnd);
+            panel::sync_scroll_timer(hwnd);
             0
         }
         WM_ERASEBKGND => 1,
         WM_MOUSEMOVE => {
             cancel_hide_flyout();
+            panel::set_hover(hwnd, mouse_hit(hwnd, lparam));
             track_mouse(hwnd, false);
             0
         }
         WM_MOUSELEAVE => {
+            panel::clear_hover(hwnd);
             schedule_hide_flyout();
+            0
+        }
+        WM_RBUTTONUP => {
+            show_theme_menu(hwnd);
+            0
+        }
+        WM_TIMER if wparam == panel::SCROLL_TIMER => {
+            if IsWindowVisible(hwnd) != 0 {
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                panel::clear_hover(hwnd);
+            }
             0
         }
         WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
@@ -3089,6 +2526,7 @@ pub fn run() {
     // Acrylic is retired; Windows owns taskbar appearance. Never reactivate old preferences.
     TASKBAR_ACRYLIC.store(false, Ordering::Release);
     SYSTEM_USAGE_ENABLED.store(system_usage::preference_enabled(), Ordering::Release);
+    enable_alerts(taskbar::reset_alerts_enabled());
 
     unsafe {
         SetProcessDpiAwarenessContext(-4isize);
@@ -3141,7 +2579,7 @@ pub fn run() {
         );
         if flyout != 0 {
             FLYOUT_WINDOW.store(flyout, Ordering::Release);
-            FLYOUT_GLASS.store(apply_flyout_glass(flyout), Ordering::Release);
+            apply_flyout_appearance(flyout);
         }
 
         SetTimer(hwnd, TIMER_POSITION, POSITION_INTERVAL_MS, None);
@@ -3159,6 +2597,9 @@ pub fn run() {
             taskbar::apply_acrylic();
         }
         trigger_refresh();
+        if alerts_enabled() {
+            trigger_saved_refresh(false);
+        }
         #[cfg(debug_assertions)]
         if std::env::var_os("HICODEX_PREVIEW").is_some() {
             show_flyout(hwnd);
@@ -3177,6 +2618,37 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_alert_menu_matches_the_preference() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetMenuState, GetMenuStringW, MF_BYCOMMAND,
+        };
+        for enabled in [false, true] {
+            unsafe {
+                let menu = CreatePopupMenu();
+                assert_ne!(menu, 0);
+                append_reset_alert_option(menu, enabled);
+                let id = MENU_RESET_ALERTS as u32;
+                let state = GetMenuState(menu, id, MF_BYCOMMAND);
+                let mut label = [0u16; 80];
+                let length = GetMenuStringW(
+                    menu,
+                    id,
+                    label.as_mut_ptr(),
+                    label.len() as i32,
+                    MF_BYCOMMAND,
+                );
+                DestroyMenu(menu);
+                assert_ne!(state, u32::MAX);
+                assert_eq!(state & MF_CHECKED != 0, enabled);
+                assert_eq!(
+                    String::from_utf16_lossy(&label[..length as usize]),
+                    "Notify on quota reset (all accounts)"
+                );
+            }
+        }
+    }
 
     #[test]
     fn continuous_layout_events_are_rate_limited_without_delaying_the_first_pass() {
@@ -3217,17 +2689,17 @@ mod tests {
     }
 
     #[test]
-    fn hidden_account_never_exposes_identity_even_after_refresh() {
-        for email in [
-            None,
-            Some("alice123@gmail.com"),
-            Some("another@example.com"),
+    fn hidden_account_only_shows_a_short_prefix_after_refresh() {
+        for (email, expected) in [
+            (None, "--"),
+            (Some("alice123@gmail.com"), "al**"),
+            (Some("another@example.com"), "an**"),
         ] {
             let account = rpc::AccountSummary {
                 email: email.map(str::to_owned),
                 ..Default::default()
             };
-            assert_eq!(account_display(&account, false), "*****");
+            assert_eq!(account_display(&account, false), expected);
         }
     }
 
@@ -3318,66 +2790,69 @@ mod resource_tests {
     }
 
     #[test]
+    #[ignore = "sends a labelled test notification to the interactive Windows desktop"]
+    fn windows_reset_notification() {
+        let widget = unsafe { FixtureWindow::new(false, 1, 1) };
+        assert!(reset_alerts::show(widget.0, "测试 · sa** · 5h 已恢复"));
+        std::thread::sleep(Duration::from_secs(5));
+        reset_alerts::remove(widget.0);
+    }
+
+    #[test]
     #[ignore = "exports synthetic native UI previews without launching a meter or reading credentials"]
     fn render_multi_account_panel_preview() {
-        let usage = UsageSnapshot {
-            five_hour: Some(QuotaWindow {
-                used_percent: 19.0,
-                window_duration_minutes: 300,
-                resets_at: now_unix() + 7200,
-            }),
-            weekly: Some(QuotaWindow {
-                used_percent: 38.0,
-                window_duration_minutes: 10080,
-                resets_at: now_unix() + 345600,
-            }),
-            ..Default::default()
-        };
         let mut state = AppState {
-            usage: usage.clone(),
-            updated_at: Some(now_unix()),
             status: Status::Ready,
+            updated_at: Some(now_unix()),
             ..Default::default()
         };
-        for i in 0..3 {
+        let now = now_unix();
+        for (i, (name, week, days, hours, minutes, credits)) in [
+            ("Work", 62, 4, 12, 35, 2),
+            ("Personal.work@example.invalid", 100, 2, 100, 180, 0),
+            ("Backup", 43, 6, 58, 120, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let usage = UsageSnapshot {
+                five_hour: Some(QuotaWindow {
+                    used_percent: f64::from(100 - hours),
+                    window_duration_minutes: 300,
+                    resets_at: now + minutes * 60,
+                }),
+                weekly: Some(QuotaWindow {
+                    used_percent: f64::from(100 - week),
+                    window_duration_minutes: 10080,
+                    resets_at: now + days * 86400,
+                }),
+                reset_credits: Some(credits),
+                ..Default::default()
+            };
+            if i == 0 {
+                state.usage = usage.clone();
+            }
             state.saved_accounts.push(account_usage::Row {
                 account: accounts::Account {
                     key: format!("fixture-{i}::workspace"),
                     email: format!("fixture-{i}@example.invalid"),
-                    alias: String::new(),
+                    alias: name.into(),
                     plan: "Plus".into(),
                 },
                 active: i == 0,
-                usage: if i < 2 { Some(usage.clone()) } else { None },
-                updated_at: if i < 2 { Some(now_unix() - 180) } else { None },
-                error: if i == 2 {
-                    Some("Synthetic sign-in failure".into())
-                } else {
-                    None
-                },
+                usage: Some(usage),
+                updated_at: Some(now - 180),
+                error: None,
                 refreshing: false,
             });
         }
-        state.saved_accounts[1]
-            .usage
-            .as_mut()
-            .unwrap()
-            .five_hour
-            .as_mut()
-            .unwrap()
-            .used_percent = 65.0;
-        state.saved_accounts[1]
-            .usage
-            .as_mut()
-            .unwrap()
-            .weekly
-            .as_mut()
-            .unwrap()
-            .used_percent = 10.0;
         PANEL_ROWS.store(3, Ordering::Release);
-        ACCOUNT_VISIBLE.store(false, Ordering::Release);
         unsafe {
-            for dpi in [96u32, 144] {
+            for (dpi, dark, visible) in
+                [(96u32, true, false), (120, true, true), (144, false, false)]
+            {
+                panel::set_dark_mode(dark);
+                ACCOUNT_VISIBLE.store(visible, Ordering::Release);
                 let width = panel_layout::WIDTH * dpi as i32 / 96;
                 let height = panel_layout::height(3) * dpi as i32 / 96;
                 let dc = CreateCompatibleDC(0);
@@ -3401,16 +2876,16 @@ mod resource_tests {
                     right: width,
                     bottom: height,
                 };
-                paint_account_panel(dc, bounds, &state, dpi);
+                panel::paint(dc, bounds, &state, dpi);
                 // Warm font fallback caches, then require no growth across 1000 paints.
                 for _ in 0..100 {
-                    paint_account_panel(dc, bounds, &state, dpi);
+                    panel::paint(dc, bounds, &state, dpi);
                 }
                 // Flush GDI batches before comparing object counts.
                 windows_sys::Win32::Graphics::Gdi::GdiFlush();
                 let baseline = resources();
                 for _ in 0..1000 {
-                    paint_account_panel(dc, bounds, &state, dpi);
+                    panel::paint(dc, bounds, &state, dpi);
                 }
                 windows_sys::Win32::Graphics::Gdi::GdiFlush();
                 let after = resources();
@@ -3431,7 +2906,17 @@ mod resource_tests {
                     40,
                 ));
                 output.extend_from_slice(std::slice::from_raw_parts(bits.cast::<u8>(), bytes));
-                std::fs::write(format!("target/multi-account-panel-{dpi}.bmp"), output).unwrap();
+                std::fs::write(format!("target/multi-account-panel-{dpi}.bmp"), &output).unwrap();
+                if visible {
+                    panel::test_scroll_end();
+                    panel::paint(dc, bounds, &state, dpi);
+                    windows_sys::Win32::Graphics::Gdi::GdiFlush();
+                    let end = std::slice::from_raw_parts(bits.cast::<u8>(), bytes);
+                    assert_ne!(&output[54..], end);
+                    output[54..].copy_from_slice(end);
+                    std::fs::write("target/multi-account-panel-scroll.bmp", output).unwrap();
+                    panel::test_scroll_reset();
+                }
                 SelectObject(dc, old);
                 DeleteObject(bitmap);
                 DeleteDC(dc);

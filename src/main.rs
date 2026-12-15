@@ -12,6 +12,7 @@ mod panel_layout;
 mod process_guard;
 mod quota;
 mod rebar;
+mod reset_alerts;
 mod rpc;
 mod startup;
 mod system_usage;
