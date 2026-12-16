@@ -541,10 +541,17 @@ impl Panel {
         let percent = quota.remaining_percent();
         let (ink, fill) = if failed {
             (palette.muted, palette.muted)
-        } else if percent <= 20 {
-            (palette.warning, palette.warning)
         } else {
-            (palette.ink, palette.fill)
+            let tone = quota_tone(percent);
+            let color = tone.color(!DARK.get());
+            (
+                color,
+                if tone == Tone::Good {
+                    palette.fill
+                } else {
+                    color
+                },
+            )
         };
         self.label(
             self.number,

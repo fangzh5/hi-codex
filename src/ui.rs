@@ -88,6 +88,8 @@ const WM_MULTI_UPDATED: u32 = WM_APP + 4;
 
 const MENU_LANGUAGE_EN: i32 = 1018;
 const MENU_LANGUAGE_ZH: i32 = 1019;
+const MENU_NORMAL: i32 = 1024;
+const MENU_MINIMAL: i32 = 1025;
 const MENU_THEME_DARK: i32 = 1021;
 const MENU_THEME_LIGHT: i32 = 1022;
 const MENU_THEME_SYSTEM: i32 = 1023;
@@ -128,6 +130,7 @@ static OUTSIDE_TICKS: AtomicU32 = AtomicU32::new(0);
 static HOVER_SUPPRESSED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_CENTERED: AtomicBool = AtomicBool::new(false);
 static TASKBAR_ACRYLIC: AtomicBool = AtomicBool::new(false);
+static MINIMAL: AtomicBool = AtomicBool::new(false);
 static SYSTEM_USAGE_ENABLED: AtomicBool = AtomicBool::new(false);
 static SWITCH_MODE: AtomicBool = AtomicBool::new(false);
 static ACCOUNT_VISIBLE: AtomicBool = AtomicBool::new(false);
@@ -819,13 +822,38 @@ fn quota_reset_compact(quota: Option<&QuotaWindow>) -> String {
     }
 }
 
-fn color_for(quota: Option<&QuotaWindow>) -> u32 {
-    match quota.map(QuotaWindow::remaining_percent) {
-        Some(0..=20) => rgb(255, 115, 115),
-        Some(21..=50) => rgb(242, 198, 109),
-        Some(_) => rgb(120, 217, 139),
-        None => rgb(146, 153, 165),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Tone {
+    Good,
+    Warning,
+    Critical,
+}
+
+impl Tone {
+    fn color(self, light: bool) -> u32 {
+        match (self, light) {
+            (Self::Good, false) => rgb(120, 217, 139),
+            (Self::Good, true) => rgb(7, 108, 88),
+            (Self::Warning, false) => rgb(242, 198, 109),
+            (Self::Warning, true) => rgb(151, 84, 12),
+            (Self::Critical, false) => rgb(255, 115, 115),
+            (Self::Critical, true) => rgb(183, 40, 45),
+        }
     }
+}
+
+fn quota_tone(percent: u8) -> Tone {
+    match percent {
+        0..=20 => Tone::Critical,
+        21..=50 => Tone::Warning,
+        _ => Tone::Good,
+    }
+}
+
+fn color_for(quota: Option<&QuotaWindow>) -> u32 {
+    quota.map_or(rgb(146, 153, 165), |q| {
+        quota_tone(q.remaining_percent()).color(false)
+    })
 }
 
 fn system_usage_value(value: Option<u8>) -> String {
@@ -852,10 +880,15 @@ unsafe fn refresh_system_usage(hwnd: HWND) {
     let sampler = SYSTEM_USAGE_SAMPLER
         .get_or_init(|| Mutex::new(system_usage::SystemUsageSampler::default()));
     let sample = sampler.lock().ok().map(|mut sampler| sampler.sample());
+    let mut resize = false;
     if let (Some(sample), Some(state)) = (sample, STATE.get()) {
         if let Ok(mut state) = state.lock() {
+            resize = full_system_column(state.system_usage) != full_system_column(sample);
             state.system_usage = sample;
         }
+    }
+    if resize && MINIMAL.load(Ordering::Relaxed) {
+        position_widget(hwnd);
     }
     InvalidateRect(hwnd, null(), 0);
 }
@@ -865,15 +898,11 @@ unsafe fn create_font_with_quality(
     logical_pixels: i32,
     weight: u32,
     quality: u32,
-    explicit_semibold: bool,
+    family: &str,
 ) -> HFONT {
     let height = -((logical_pixels * dpi as i32) / 96).max(logical_pixels);
     // Name the installed face explicitly to avoid inconsistent GDI weight matching.
-    let face = wide(if explicit_semibold && weight == FW_SEMIBOLD {
-        "Segoe UI Semibold"
-    } else {
-        "Segoe UI"
-    });
+    let face = wide(family);
     CreateFontW(
         height,
         0,
@@ -893,7 +922,17 @@ unsafe fn create_font_with_quality(
 }
 
 unsafe fn create_font(dpi: u32, logical_pixels: i32, weight: u32) -> HFONT {
-    create_font_with_quality(dpi, logical_pixels, weight, CLEARTYPE_NATURAL_QUALITY, true)
+    create_font_with_quality(
+        dpi,
+        logical_pixels,
+        weight,
+        CLEARTYPE_NATURAL_QUALITY,
+        if weight == FW_SEMIBOLD {
+            "Segoe UI Semibold"
+        } else {
+            "Segoe UI"
+        },
+    )
 }
 
 unsafe fn create_widget_font(dpi: u32, logical_pixels: i32, weight: u32) -> HFONT {
@@ -902,7 +941,7 @@ unsafe fn create_widget_font(dpi: u32, logical_pixels: i32, weight: u32) -> HFON
         logical_pixels,
         weight,
         ANTIALIASED_QUALITY.into(),
-        false,
+        "Segoe UI",
     )
 }
 
@@ -1124,24 +1163,45 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     }
 
     let dpi = GetDpiForWindow(hwnd).max(96);
-    let label_font = create_widget_font(dpi, 15, FW_SEMIBOLD);
+    let minimal = MINIMAL.load(Ordering::Relaxed);
     let value_font = create_widget_font(dpi, 16, FW_SEMIBOLD);
+    // Shared font metrics keep all three fields on the same baseline.
+    let label_font = value_font;
     let (quota, system) = widget_snapshot();
 
-    let label_color = rgb(232, 235, 241);
     let value_muted = rgb(196, 201, 210);
-    let half = height / 2;
-    let padding = ((5 * dpi as i32) / 96).max(4);
-    let show_system_usage = SYSTEM_USAGE_ENABLED.load(Ordering::Acquire);
-    let quota_left = if show_system_usage {
-        ((92 * dpi as i32) / 96).max(90)
+    let label_color = if minimal {
+        value_muted
     } else {
-        0
+        rgb(232, 235, 241)
     };
-    let quota_value_left = quota_left + ((54 * dpi as i32) / 96).max(51);
-    let system_value_left = ((49 * dpi as i32) / 96).max(46);
-    let system_right = ((90 * dpi as i32) / 96).max(86);
+    let half = height / 2;
+    let show_system_usage = SYSTEM_USAGE_ENABLED.load(Ordering::Acquire);
+    let columns = widget_columns(
+        mask_dc,
+        dpi,
+        minimal,
+        show_system_usage,
+        full_columns(&quota, system),
+    );
+    let WidgetColumns {
+        padding,
+        system_value_left,
+        system_right,
+        quota_left,
+        quota_value_left,
+        quota_reset_left,
+        ..
+    } = columns;
+    let [cpu, ram, week, hour] = widget_labels(minimal);
+    let numeric_flags = DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
     let common_flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS;
+    let label_flags = if minimal {
+        common_flags | windows_sys::Win32::Graphics::Gdi::DT_CENTER
+    } else {
+        common_flags
+    };
+    let label_gap = if minimal { columns.gap } else { 0 };
     let shadow_offset = ((dpi as i32) / 96).max(1);
     let mut layer = WidgetLayer {
         mask_dc,
@@ -1156,13 +1216,13 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         let cpu_label = RECT {
             left: padding,
             top: 0,
-            right: system_value_left,
+            right: system_value_left - label_gap,
             bottom: half,
         };
         let ram_label = RECT {
             left: padding,
             top: half,
-            right: system_value_left,
+            right: system_value_left - label_gap,
             bottom: height,
         };
         let cpu_value = RECT {
@@ -1177,38 +1237,38 @@ unsafe fn render_widget_layered(hwnd: HWND) {
             right: system_right,
             bottom: height,
         };
-        layer.draw_text(label_font, label_color, "CPU:", cpu_label, common_flags);
-        layer.draw_text(label_font, label_color, "RAM:", ram_label, common_flags);
+        layer.draw_text(label_font, label_color, cpu, cpu_label, label_flags);
+        layer.draw_text(label_font, label_color, ram, ram_label, label_flags);
         layer.draw_text(
             value_font,
             color_for_system_load(system.cpu_percent),
             &system_usage_value(system.cpu_percent),
             cpu_value,
-            common_flags,
+            numeric_flags,
         );
         layer.draw_text(
             value_font,
             color_for_system_load(system.memory_percent),
             &system_usage_value(system.memory_percent),
             ram_value,
-            common_flags,
+            numeric_flags,
         );
     }
 
     let week_label = RECT {
         left: quota_left + padding,
         top: 0,
-        right: quota_value_left,
+        right: quota_value_left - label_gap,
         bottom: half,
     };
     let hour_label = RECT {
         left: quota_left + padding,
         top: half,
-        right: quota_value_left,
+        right: quota_value_left - label_gap,
         bottom: height,
     };
-    layer.draw_text(label_font, label_color, "Week:", week_label, common_flags);
-    layer.draw_text(label_font, label_color, "Hour:", hour_label, common_flags);
+    layer.draw_text(label_font, label_color, week, week_label, label_flags);
+    layer.draw_text(label_font, label_color, hour, hour_label, label_flags);
 
     let (week_text, week_reset, hour_text, hour_reset, week_color, hour_color) = match quota {
         WidgetQuota::Loading => (
@@ -1237,16 +1297,10 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         ),
     };
 
-    let reset_gap = ((4 * dpi as i32) / 96).max(4);
-    let quota_reset_left = quota_value_left
-        + text_width(mask_dc, value_font, &week_text)
-            .max(text_width(mask_dc, value_font, &hour_text))
-        + reset_gap;
-
     let week_value = RECT {
         left: quota_value_left,
         top: 0,
-        right: width - padding,
+        right: quota_reset_left - columns.gap,
         bottom: half,
     };
     let week_reset_rect = RECT {
@@ -1258,7 +1312,7 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     let hour_value = RECT {
         left: quota_value_left,
         top: half,
-        right: width - padding,
+        right: quota_reset_left - columns.gap,
         bottom: height,
     };
     let hour_reset_rect = RECT {
@@ -1267,7 +1321,13 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         right: width - padding,
         bottom: height,
     };
-    layer.draw_text(value_font, week_color, &week_text, week_value, common_flags);
+    layer.draw_text(
+        value_font,
+        week_color,
+        &week_text,
+        week_value,
+        numeric_flags,
+    );
     layer.draw_text(
         value_font,
         value_muted,
@@ -1275,7 +1335,13 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         week_reset_rect,
         common_flags,
     );
-    layer.draw_text(value_font, hour_color, &hour_text, hour_value, common_flags);
+    layer.draw_text(
+        value_font,
+        hour_color,
+        &hour_text,
+        hour_value,
+        numeric_flags,
+    );
     layer.draw_text(
         value_font,
         value_muted,
@@ -1284,7 +1350,6 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         common_flags,
     );
 
-    DeleteObject(label_font);
     DeleteObject(value_font);
 
     let source = POINT { x: 0, y: 0 };
@@ -1333,48 +1398,112 @@ unsafe fn draw_widget(hwnd: HWND) {
     render_widget_layered(hwnd);
 }
 
-unsafe fn widget_width(tray: HWND, dpi: u32) -> i32 {
-    if !SYSTEM_USAGE_ENABLED.load(Ordering::Acquire) {
-        return ((122 * dpi as i32) / 96).max(116);
+fn widget_labels(minimal: bool) -> [&'static str; 4] {
+    if minimal {
+        ["C", "R", "W", "H"]
+    } else {
+        ["CPU:", "RAM:", "Week:", "Hour:"]
     }
+}
 
-    let (quota, _) = widget_snapshot();
-    let (week_text, week_reset, hour_text, hour_reset) = match quota {
-        WidgetQuota::Loading => (
-            "\u{2026}".to_owned(),
-            String::new(),
-            "\u{2026}".to_owned(),
-            String::new(),
-        ),
-        WidgetQuota::Error => ("!".to_owned(), String::new(), "!".to_owned(), String::new()),
-        WidgetQuota::Ready { weekly, five_hour } => (
-            quota_value(weekly.as_ref()),
-            quota_reset_compact(weekly.as_ref()),
-            quota_value(five_hour.as_ref()),
-            quota_reset_compact(five_hour.as_ref()),
-        ),
+#[derive(Clone, Copy)]
+struct WidgetColumns {
+    padding: i32,
+    gap: i32,
+    system_value_left: i32,
+    system_right: i32,
+    quota_left: i32,
+    quota_value_left: i32,
+    quota_reset_left: i32,
+    width: i32,
+}
+
+fn full_system_column(system: system_usage::SystemUsage) -> bool {
+    system.cpu_percent == Some(100) || system.memory_percent == Some(100)
+}
+
+fn full_columns(quota: &WidgetQuota, system: system_usage::SystemUsage) -> (bool, bool) {
+    let full = match quota {
+        WidgetQuota::Ready { weekly, five_hour } => [weekly, five_hour]
+            .into_iter()
+            .flatten()
+            .any(|q| q.remaining_percent() == 100),
+        _ => false,
     };
+    (full_system_column(system), full)
+}
 
-    let dc = GetDC(tray);
-    if dc == 0 {
-        return ((218 * dpi as i32) / 96).max(210);
+// Keep positions stable across single- and double-digit readings. In Minimal
+// only the pair containing 100% needs room for a third digit.
+unsafe fn widget_columns(
+    dc: HDC,
+    dpi: u32,
+    minimal: bool,
+    system: bool,
+    full: (bool, bool),
+) -> WidgetColumns {
+    type Key = (u32, bool, bool, bool, bool);
+    thread_local! {static LAST:std::cell::Cell<Option<(Key,WidgetColumns)>>=const{std::cell::Cell::new(None)};}
+    let key = (dpi, minimal, system, full.0, full.1);
+    if let Some((_, columns)) = LAST.get().filter(|(k, _)| *k == key) {
+        return columns;
     }
-    let font = create_widget_font(dpi, 16, FW_SEMIBOLD);
-    let value_width = text_width(dc, font, &week_text).max(text_width(dc, font, &hour_text));
-    let reset_width = text_width(dc, font, &week_reset).max(text_width(dc, font, &hour_reset));
-    DeleteObject(font);
-    ReleaseDC(tray, dc);
+    let px = |n: i32| (n * dpi as i32 + 48) / 96;
+    let padding = px(4);
+    let gap = px(if minimal { 4 } else { 3 });
+    let value = create_widget_font(dpi, 16, FW_SEMIBOLD);
+    let [cpu, ram, week, hour] = widget_labels(minimal);
+    let label_width = |a, b| text_width(dc, value, a).max(text_width(dc, value, b));
+    let percent =
+        |full: bool| text_width(dc, value, if minimal && !full { "88%" } else { "100%" }) + 1;
 
-    let padding = ((5 * dpi as i32) / 96).max(4);
-    let quota_left = ((92 * dpi as i32) / 96).max(90);
-    let quota_value_left = quota_left + ((54 * dpi as i32) / 96).max(51);
-    let reset_gap = if reset_width > 0 {
-        ((4 * dpi as i32) / 96).max(4)
+    let reset = ["59m", "47h", "now", "99d"]
+        .iter()
+        .map(|t| text_width(dc, value, t))
+        .max()
+        .unwrap()
+        + 1;
+    let system_value_left = padding + label_width(cpu, ram) + gap;
+    let system_right = system_value_left + percent(full.0);
+    let quota_left = if system {
+        system_right + px(if minimal { 8 } else { 6 })
     } else {
         0
     };
-    (quota_value_left + value_width + reset_gap + reset_width + padding)
-        .max(((176 * dpi as i32) / 96).max(170))
+    let quota_value_left = quota_left + padding + label_width(week, hour) + gap;
+    let quota_reset_left = quota_value_left + percent(full.1) + gap;
+    let width = quota_reset_left + reset + padding;
+    DeleteObject(value);
+    let columns = WidgetColumns {
+        padding,
+        gap,
+        system_value_left,
+        system_right,
+        quota_left,
+        quota_value_left,
+        quota_reset_left,
+        width,
+    };
+    LAST.set(Some((key, columns)));
+    columns
+}
+
+unsafe fn widget_width(tray: HWND, dpi: u32) -> i32 {
+    let system = SYSTEM_USAGE_ENABLED.load(Ordering::Acquire);
+    let dc = GetDC(tray);
+    if dc == 0 {
+        return (if system { 230 } else { 140 }) * dpi as i32 / 96;
+    }
+    let minimal = MINIMAL.load(Ordering::Relaxed);
+    let full = if minimal {
+        let (q, sys) = widget_snapshot();
+        full_columns(&q, sys)
+    } else {
+        (true, true)
+    };
+    let width = widget_columns(dc, dpi, minimal, system, full).width;
+    ReleaseDC(tray, dc);
+    width
 }
 
 unsafe fn position_widget(hwnd: HWND) {
@@ -1922,6 +2051,27 @@ unsafe fn show_context_menu(hwnd: HWND) {
             MENU_CENTER_TASKBAR as usize,
             center_taskbar_label.as_ptr(),
         );
+        let styles = CreatePopupMenu();
+        if styles != 0 {
+            let minimal = MINIMAL.load(Ordering::Relaxed);
+            for (id, label, checked) in [
+                (MENU_NORMAL, "Normal", !minimal),
+                (MENU_MINIMAL, "Minimal", minimal),
+            ] {
+                AppendMenuW(
+                    styles,
+                    MF_STRING | if checked { MF_CHECKED } else { 0 },
+                    id as usize,
+                    wide(crate::locale::text(label)).as_ptr(),
+                );
+            }
+            AppendMenuW(
+                settings,
+                MF_POPUP,
+                styles as usize,
+                wide(crate::locale::text("Taskbar style")).as_ptr(),
+            );
+        }
         let themes = theme_menu();
         if themes != 0 {
             AppendMenuW(
@@ -2078,6 +2228,17 @@ unsafe fn show_context_menu(hwnd: HWND) {
             } else if taskbar::set_acrylic_preference(false).is_ok() {
                 TASKBAR_ACRYLIC.store(false, Ordering::Release);
                 taskbar::restore_acrylic();
+            }
+        }
+        MENU_NORMAL | MENU_MINIMAL => {
+            let minimal = command as i32 == MENU_MINIMAL;
+            if taskbar::set_minimal(minimal).is_err() {
+                MessageBoxW(hwnd,wide(crate::locale::text("Could not save taskbar style.")).as_ptr(),wide("HiCodex").as_ptr(),MB_ICONWARNING);
+            } else {
+                MINIMAL.store(minimal,Ordering::Relaxed);
+                position_widget(hwnd);
+                InvalidateRect(hwnd,null(),0);
+                if flyout!=0 {InvalidateRect(flyout,null(),0);}
             }
         }
         MENU_SYSTEM_USAGE => {
@@ -2542,6 +2703,7 @@ pub fn run() {
     TASKBAR_CENTERED.store(taskbar::preference_enabled(), Ordering::Release);
     // Acrylic is retired; Windows owns taskbar appearance. Never reactivate old preferences.
     TASKBAR_ACRYLIC.store(false, Ordering::Release);
+    MINIMAL.store(taskbar::minimal_enabled(), Ordering::Relaxed);
     SYSTEM_USAGE_ENABLED.store(system_usage::preference_enabled(), Ordering::Release);
     enable_alerts(taskbar::reset_alerts_enabled());
 
@@ -2643,6 +2805,65 @@ mod tests {
         assert!(Arc::ptr_eq(&paint.saved_accounts, &state.saved_accounts));
         let _ = Arc::make_mut(&mut state.saved_accounts);
         assert!(!Arc::ptr_eq(&paint.saved_accounts, &state.saved_accounts));
+    }
+
+    #[test]
+    fn quota_colors_are_independent_of_label_style() {
+        use Tone::*;
+        for (percent, tone) in [
+            (0, Critical),
+            (20, Critical),
+            (21, Warning),
+            (50, Warning),
+            (51, Good),
+            (100, Good),
+        ] {
+            assert_eq!(quota_tone(percent), tone);
+        }
+        assert_eq!(color_for_system_load(Some(16)), rgb(70, 130, 220));
+        assert_eq!(color_for_system_load(Some(35)), Good.color(false));
+    }
+
+    #[test]
+    fn taskbar_columns_fit_both_styles_and_scale() {
+        assert_eq!(widget_labels(true), ["C", "R", "W", "H"]);
+        assert_eq!(widget_labels(false), ["CPU:", "RAM:", "Week:", "Hour:"]);
+        unsafe {
+            let dc = CreateCompatibleDC(0);
+            assert_ne!(dc, 0);
+            for dpi in [96, 120, 144, 192] {
+                let font = create_widget_font(dpi, 16, FW_SEMIBOLD);
+                for system in [false, true] {
+                    let normal = widget_columns(dc, dpi, false, system, (true, true));
+                    let mini = widget_columns(dc, dpi, true, system, (true, true));
+                    assert!(mini.width < normal.width);
+                    let compact = widget_columns(dc, dpi, true, system, (false, false));
+                    assert!(compact.width < mini.width);
+                    assert!(
+                        compact.quota_reset_left - compact.gap - compact.quota_value_left
+                            >= text_width(dc, font, "97%")
+                    );
+                    for c in [normal, mini, compact] {
+                        for value in ["1%", "88%", "100%"] {
+                            if value == "100%" && c.width == compact.width {
+                                continue;
+                            }
+                            let w = text_width(dc, font, value);
+                            assert!(c.system_right - c.system_value_left >= w);
+                            assert!(c.quota_reset_left - c.gap - c.quota_value_left >= w);
+                        }
+                        for value in ["59m", "48h", "7d", "now"] {
+                            assert!(
+                                c.width - c.padding - c.quota_reset_left
+                                    >= text_width(dc, font, value)
+                            );
+                        }
+                    }
+                }
+                DeleteObject(font);
+            }
+            DeleteDC(dc);
+        }
     }
 
     #[test]

@@ -251,6 +251,16 @@ pub fn reset_alerts_enabled() -> bool {
     preference_enabled_for(RESET_ALERTS_VALUE)
 }
 
+const MINIMAL_VALUE: &str = "MinimalTaskbar";
+
+pub fn minimal_enabled() -> bool {
+    preference_enabled_for(MINIMAL_VALUE)
+}
+
+pub fn set_minimal(enabled: bool) -> Result<(), String> {
+    set_preference_for(MINIMAL_VALUE, enabled)
+}
+
 pub fn set_reset_alerts(enabled: bool) -> Result<(), String> {
     set_preference_for(RESET_ALERTS_VALUE, enabled)
 }
