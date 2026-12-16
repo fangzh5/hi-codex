@@ -59,29 +59,42 @@ impl std::fmt::Debug for Account {
     }
 }
 
-pub fn masked_name(name: &str) -> String {
+fn masked_prefix(name: &str) -> &str {
     let name = name.trim();
     if name == "Phone login" {
-        return "**".to_owned();
+        return "";
     }
     let local = name.split('@').next().unwrap_or_default();
-    // Keep at least one character private, even for short aliases or email names.
-    let visible = local.chars().take(3).count().saturating_sub(1);
-    let prefix: String = local.chars().take(visible).collect();
-    format!("{prefix}**")
+    // Expose up to two characters, keeping at least one private.
+    let end = local.char_indices().take(3).last().map_or(0, |(i, _)| i);
+    &local[..end]
+}
+
+pub fn masked_name(name: &str) -> String {
+    format!("{}**", masked_prefix(name))
 }
 
 impl Account {
-    pub fn display_name(&self, visible: bool) -> String {
+    // All masked labels share the same suffix, so compare borrowed prefixes.
+    pub(crate) fn display_prefix(&self, visible: bool) -> &str {
         let name = if self.alias.is_empty() {
             &self.email
         } else {
             &self.alias
         };
         if visible {
-            name.clone()
+            name
         } else {
-            masked_name(name)
+            masked_prefix(name)
+        }
+    }
+
+    pub fn display_name(&self, visible: bool) -> String {
+        let name = self.display_prefix(visible);
+        if visible {
+            name.to_owned()
+        } else {
+            format!("{name}**")
         }
     }
 

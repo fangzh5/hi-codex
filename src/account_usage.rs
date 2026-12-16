@@ -64,14 +64,15 @@ pub fn reconcile(rows: &mut Vec<Row>, list: AccountList) {
 }
 
 pub fn panel_label(rows: &[Row], index: usize, visible: bool) -> String {
-    let name = rows[index].account.display_name(visible);
+    let prefix = rows[index].account.display_prefix(visible);
     let duplicate = rows.iter().enumerate().any(|(other, row)| {
         other != index
             && row
                 .account
-                .display_name(visible)
-                .eq_ignore_ascii_case(&name)
+                .display_prefix(visible)
+                .eq_ignore_ascii_case(prefix)
     });
+    let name = rows[index].account.display_name(visible);
     if duplicate {
         format!("#{} {name}", index + 1)
     } else {

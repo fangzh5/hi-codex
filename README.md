@@ -17,7 +17,7 @@ A lightweight Windows taskbar utility for Codex usage and account switching.
 
 Download `HiCodex.exe` from [Releases](../../releases), quit any older HiCodex instance, and launch it. Hover over the taskbar meter to view accounts; right-click the meter for account management and preferences.
 
-See the [0.7.0 release notes](docs/releases/v0.7.0.md).
+See the [0.7.1 release notes](docs/releases/v0.7.1.md).
 
 ## Interface and controls
 

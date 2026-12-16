@@ -17,7 +17,7 @@
 
 从 [Releases](../../releases) 下载 `HiCodex.exe`，退出旧版 HiCodex 后启动。悬停任务栏小组件查看账号，右键打开账号管理与偏好设置。
 
-版本变更见 [0.7.0 发布说明](docs/releases/v0.7.0.zh-CN.md)。
+版本变更见 [0.7.1 发布说明](docs/releases/v0.7.1.zh-CN.md)。
 
 ## 界面与操作
 

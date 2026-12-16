@@ -187,7 +187,8 @@ struct AppState {
     updated_at: Option<i64>,
     system_usage: system_usage::SystemUsage,
     account_feedback: Option<String>,
-    saved_accounts: Vec<account_usage::Row>,
+    // Paint outside the mutex. Only a refresh overlapping a paint needs a copy.
+    saved_accounts: Arc<Vec<account_usage::Row>>,
     saved_accounts_error: Option<String>,
 }
 
@@ -200,7 +201,7 @@ impl Default for AppState {
             updated_at: None,
             system_usage: system_usage::SystemUsage::default(),
             account_feedback: None,
-            saved_accounts: Vec::new(),
+            saved_accounts: Arc::default(),
             saved_accounts_error: None,
         }
     }
@@ -407,7 +408,7 @@ fn trigger_saved_refresh(force: bool) {
                             tracker.reconcile(&list);
                         }
                     }
-                    account_usage::reconcile(&mut state.saved_accounts, list);
+                    account_usage::reconcile(Arc::make_mut(&mut state.saved_accounts), list);
                     state.saved_accounts_error = None;
                 }
             }
@@ -419,8 +420,7 @@ fn trigger_saved_refresh(force: bool) {
                     break;
                 }
                 if let Some(mut state) = STATE.get().and_then(|state| state.lock().ok()) {
-                    if let Some(row) = state
-                        .saved_accounts
+                    if let Some(row) = Arc::make_mut(&mut state.saved_accounts)
                         .iter_mut()
                         .find(|row| row.account.key == key)
                     {
@@ -433,8 +433,7 @@ fn trigger_saved_refresh(force: bool) {
                     break;
                 }
                 if let Some(mut state) = STATE.get().and_then(|state| state.lock().ok()) {
-                    if let Some(row) = state
-                        .saved_accounts
+                    if let Some(row) = Arc::make_mut(&mut state.saved_accounts)
                         .iter_mut()
                         .find(|row| row.account.key == key)
                     {
@@ -465,7 +464,7 @@ fn trigger_saved_refresh(force: bool) {
             }
         }
         if let Some(mut state) = STATE.get().and_then(|state| state.lock().ok()) {
-            for row in &mut state.saved_accounts {
+            for row in Arc::make_mut(&mut state.saved_accounts) {
                 row.refreshing = false;
             }
         }
@@ -1044,6 +1043,33 @@ unsafe fn create_argb_dib(dc: HDC, width: i32, height: i32, bits: &mut *mut c_vo
     CreateDIBSection(dc, &info, DIB_RGB_COLORS, bits, 0, 0)
 }
 
+// The taskbar only needs these two windows, never account identities or errors.
+#[derive(Default)]
+enum WidgetQuota {
+    #[default]
+    Loading,
+    Error,
+    Ready {
+        weekly: Option<QuotaWindow>,
+        five_hour: Option<QuotaWindow>,
+    },
+}
+
+fn widget_snapshot() -> (WidgetQuota, system_usage::SystemUsage) {
+    let Some(state) = STATE.get().and_then(|state| state.lock().ok()) else {
+        return Default::default();
+    };
+    let quota = match state.status {
+        Status::Loading => WidgetQuota::Loading,
+        Status::Error(_) => WidgetQuota::Error,
+        Status::Ready => WidgetQuota::Ready {
+            weekly: state.usage.weekly.clone(),
+            five_hour: state.usage.five_hour.clone(),
+        },
+    };
+    (quota, state.system_usage)
+}
+
 unsafe fn render_widget_layered(hwnd: HWND) {
     let mut bounds: RECT = zeroed();
     if GetClientRect(hwnd, &mut bounds) == 0 {
@@ -1100,11 +1126,7 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let label_font = create_widget_font(dpi, 15, FW_SEMIBOLD);
     let value_font = create_widget_font(dpi, 16, FW_SEMIBOLD);
-    let snapshot = STATE
-        .get()
-        .and_then(|state| state.lock().ok())
-        .map(|state| state.clone())
-        .unwrap_or_default();
+    let (quota, system) = widget_snapshot();
 
     let label_color = rgb(232, 235, 241);
     let value_muted = rgb(196, 201, 210);
@@ -1159,15 +1181,15 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         layer.draw_text(label_font, label_color, "RAM:", ram_label, common_flags);
         layer.draw_text(
             value_font,
-            color_for_system_load(snapshot.system_usage.cpu_percent),
-            &system_usage_value(snapshot.system_usage.cpu_percent),
+            color_for_system_load(system.cpu_percent),
+            &system_usage_value(system.cpu_percent),
             cpu_value,
             common_flags,
         );
         layer.draw_text(
             value_font,
-            color_for_system_load(snapshot.system_usage.memory_percent),
-            &system_usage_value(snapshot.system_usage.memory_percent),
+            color_for_system_load(system.memory_percent),
+            &system_usage_value(system.memory_percent),
             ram_value,
             common_flags,
         );
@@ -1188,33 +1210,32 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     layer.draw_text(label_font, label_color, "Week:", week_label, common_flags);
     layer.draw_text(label_font, label_color, "Hour:", hour_label, common_flags);
 
-    let (week_text, week_reset, hour_text, hour_reset, week_color, hour_color) =
-        match snapshot.status {
-            Status::Loading => (
-                "\u{2026}".to_owned(),
-                String::new(),
-                "\u{2026}".to_owned(),
-                String::new(),
-                value_muted,
-                value_muted,
-            ),
-            Status::Error(_) => (
-                "!".to_owned(),
-                String::new(),
-                "!".to_owned(),
-                String::new(),
-                rgb(255, 115, 115),
-                rgb(255, 115, 115),
-            ),
-            Status::Ready => (
-                quota_value(snapshot.usage.weekly.as_ref()),
-                quota_reset_compact(snapshot.usage.weekly.as_ref()),
-                quota_value(snapshot.usage.five_hour.as_ref()),
-                quota_reset_compact(snapshot.usage.five_hour.as_ref()),
-                color_for(snapshot.usage.weekly.as_ref()),
-                color_for(snapshot.usage.five_hour.as_ref()),
-            ),
-        };
+    let (week_text, week_reset, hour_text, hour_reset, week_color, hour_color) = match quota {
+        WidgetQuota::Loading => (
+            "\u{2026}".to_owned(),
+            String::new(),
+            "\u{2026}".to_owned(),
+            String::new(),
+            value_muted,
+            value_muted,
+        ),
+        WidgetQuota::Error => (
+            "!".to_owned(),
+            String::new(),
+            "!".to_owned(),
+            String::new(),
+            rgb(255, 115, 115),
+            rgb(255, 115, 115),
+        ),
+        WidgetQuota::Ready { weekly, five_hour } => (
+            quota_value(weekly.as_ref()),
+            quota_reset_compact(weekly.as_ref()),
+            quota_value(five_hour.as_ref()),
+            quota_reset_compact(five_hour.as_ref()),
+            color_for(weekly.as_ref()),
+            color_for(five_hour.as_ref()),
+        ),
+    };
 
     let reset_gap = ((4 * dpi as i32) / 96).max(4);
     let quota_reset_left = quota_value_left
@@ -1317,24 +1338,20 @@ unsafe fn widget_width(tray: HWND, dpi: u32) -> i32 {
         return ((122 * dpi as i32) / 96).max(116);
     }
 
-    let snapshot = STATE
-        .get()
-        .and_then(|state| state.lock().ok())
-        .map(|state| state.clone())
-        .unwrap_or_default();
-    let (week_text, week_reset, hour_text, hour_reset) = match snapshot.status {
-        Status::Loading => (
+    let (quota, _) = widget_snapshot();
+    let (week_text, week_reset, hour_text, hour_reset) = match quota {
+        WidgetQuota::Loading => (
             "\u{2026}".to_owned(),
             String::new(),
             "\u{2026}".to_owned(),
             String::new(),
         ),
-        Status::Error(_) => ("!".to_owned(), String::new(), "!".to_owned(), String::new()),
-        Status::Ready => (
-            quota_value(snapshot.usage.weekly.as_ref()),
-            quota_reset_compact(snapshot.usage.weekly.as_ref()),
-            quota_value(snapshot.usage.five_hour.as_ref()),
-            quota_reset_compact(snapshot.usage.five_hour.as_ref()),
+        WidgetQuota::Error => ("!".to_owned(), String::new(), "!".to_owned(), String::new()),
+        WidgetQuota::Ready { weekly, five_hour } => (
+            quota_value(weekly.as_ref()),
+            quota_reset_compact(weekly.as_ref()),
+            quota_value(five_hour.as_ref()),
+            quota_reset_compact(five_hour.as_ref()),
         ),
     };
 
@@ -2620,6 +2637,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paint_snapshot_shares_rows_and_preserves_in_flight_data() {
+        let mut state = AppState::default();
+        let paint = state.clone();
+        assert!(Arc::ptr_eq(&paint.saved_accounts, &state.saved_accounts));
+        let _ = Arc::make_mut(&mut state.saved_accounts);
+        assert!(!Arc::ptr_eq(&paint.saved_accounts, &state.saved_accounts));
+    }
+
+    #[test]
     fn reset_alert_menu_matches_the_preference() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetMenuState, GetMenuStringW, MF_BYCOMMAND,
@@ -2832,7 +2858,7 @@ mod resource_tests {
             if i == 0 {
                 state.usage = usage.clone();
             }
-            state.saved_accounts.push(account_usage::Row {
+            Arc::make_mut(&mut state.saved_accounts).push(account_usage::Row {
                 account: accounts::Account {
                     key: format!("fixture-{i}::workspace"),
                     email: format!("fixture-{i}@example.invalid"),
