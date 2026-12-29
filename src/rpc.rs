@@ -425,12 +425,12 @@ fn fetch_usage_once(
     let limits_response =
         wait_for_response_cancellable(&session.receiver, 3, REQUEST_TIMEOUT, cancel)?;
     validate_usage_workspace(&limits_response, expected_workspace)?;
-    let usage = parse_rate_limit_response(&limits_response)?;
-
-    Ok(UsageResult {
-        usage,
-        account: parse_account(&account_response),
-    })
+    let account = parse_account(&account_response);
+    let mut usage = parse_rate_limit_response(&limits_response)?;
+    if usage.plan.is_none() {
+        usage.plan.clone_from(&account.plan_type);
+    }
+    Ok(UsageResult { usage, account })
 }
 
 fn validate_usage_workspace(response: &Value, expected: Option<&str>) -> Result<(), String> {

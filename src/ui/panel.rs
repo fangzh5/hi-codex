@@ -497,10 +497,6 @@ impl Panel {
                 (84, 45, 60, 22),
                 DT_RIGHT,
             );
-        } else if state.saved_accounts.is_empty() {
-            if let Some(plan) = &state.account.plan_type {
-                self.label(self.small, palette.muted, plan, (84, 45, 60, 22), DT_RIGHT);
-            }
         }
         self.label(
             self.label,
@@ -609,7 +605,43 @@ impl Panel {
                 state.updated_at,
             ),
         };
-        let width = if active || self.switching { 106 } else { 128 };
+        let plan = usage
+            .and_then(|u| u.plan.as_deref())
+            .or_else(|| {
+                if active {
+                    state.account.plan_type.as_deref()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| saved.map(|r| r.account.plan.as_str()));
+        let badge = plan.and_then(|p| {
+            ["Free", "Plus", "Pro"]
+                .into_iter()
+                .find(|name| name.eq_ignore_ascii_case(p))
+        });
+        let mut right = 144;
+        if let Some(name) = badge {
+            let (ink, bg) = match (name, DARK.get()) {
+                ("Pro", true) => (rgb(255, 209, 102), rgb(74, 61, 36)),
+                ("Pro", false) => (rgb(132, 86, 0), rgb(255, 241, 199)),
+                ("Plus", true) => (rgb(146, 197, 255), rgb(39, 62, 86)),
+                ("Plus", false) => (rgb(25, 91, 167), rgb(222, 238, 255)),
+                (_, true) => (rgb(205, 214, 223), rgb(58, 67, 77)),
+                (_, false) => (rgb(75, 90, 105), rgb(230, 235, 240)),
+            };
+            let area = (108, y + 5, 36, 17);
+            self.fill(area, bg, 9);
+            self.label(
+                self.small,
+                ink,
+                name,
+                area,
+                windows_sys::Win32::Graphics::Gdi::DT_CENTER,
+            );
+            right = 104;
+        }
+        let width = right - LEFT - if active || self.switching { 22 } else { 0 };
         let measured = text_width(self.dc, self.body, &name);
         let area = (LEFT, y + 3, width, 21);
         let mut rect = self.rect(area);
@@ -650,7 +682,7 @@ impl Panel {
         } else if self.switching {
             self.icon(
                 include_bytes!("../../assets/icons/toolbar-arrow.alpha"),
-                127,
+                right - 17,
                 y + 5,
                 palette.accent,
             );
@@ -708,6 +740,18 @@ impl Panel {
             failed,
             hover == Some(Column::Week),
         );
+        if !failed && usage.is_some_and(UsageSnapshot::no_hour_limit) {
+            paint_icon(
+                self.dc,
+                include_bytes!("../../assets/icons/toolbar-infinity.alpha"),
+                self.scale(HOUR),
+                self.scale(y + 5),
+                self.scale(24),
+                Tone::Good.color(!DARK.get()),
+            );
+            self.fill((HOUR, y + 30, METER, 4), palette.fill, 4);
+            return;
+        }
         self.meter(
             HOUR,
             y,

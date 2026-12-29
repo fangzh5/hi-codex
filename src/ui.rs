@@ -1091,6 +1091,7 @@ enum WidgetQuota {
     Ready {
         weekly: Option<QuotaWindow>,
         five_hour: Option<QuotaWindow>,
+        no_limit: bool,
     },
 }
 
@@ -1102,6 +1103,7 @@ fn widget_snapshot() -> (WidgetQuota, system_usage::SystemUsage) {
         Status::Loading => WidgetQuota::Loading,
         Status::Error(_) => WidgetQuota::Error,
         Status::Ready => WidgetQuota::Ready {
+            no_limit: state.usage.no_hour_limit(),
             weekly: state.usage.weekly.clone(),
             five_hour: state.usage.five_hour.clone(),
         },
@@ -1270,6 +1272,7 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     layer.draw_text(label_font, label_color, week, week_label, label_flags);
     layer.draw_text(label_font, label_color, hour, hour_label, label_flags);
 
+    let no_limit = matches!(&quota, WidgetQuota::Ready { no_limit: true, .. });
     let (week_text, week_reset, hour_text, hour_reset, week_color, hour_color) = match quota {
         WidgetQuota::Loading => (
             "\u{2026}".to_owned(),
@@ -1287,13 +1290,23 @@ unsafe fn render_widget_layered(hwnd: HWND) {
             rgb(255, 115, 115),
             rgb(255, 115, 115),
         ),
-        WidgetQuota::Ready { weekly, five_hour } => (
+        WidgetQuota::Ready {
+            weekly, five_hour, ..
+        } => (
             quota_value(weekly.as_ref()),
             quota_reset_compact(weekly.as_ref()),
-            quota_value(five_hour.as_ref()),
+            if no_limit {
+                "No Limit".into()
+            } else {
+                quota_value(five_hour.as_ref())
+            },
             quota_reset_compact(five_hour.as_ref()),
             color_for(weekly.as_ref()),
-            color_for(five_hour.as_ref()),
+            if no_limit {
+                Tone::Good.color(false)
+            } else {
+                color_for(five_hour.as_ref())
+            },
         ),
     };
 
@@ -1312,7 +1325,11 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     let hour_value = RECT {
         left: quota_value_left,
         top: half,
-        right: quota_reset_left - columns.gap,
+        right: if no_limit {
+            width - padding
+        } else {
+            quota_reset_left - columns.gap
+        },
         bottom: height,
     };
     let hour_reset_rect = RECT {
@@ -1326,7 +1343,11 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         week_color,
         &week_text,
         week_value,
-        numeric_flags,
+        if no_limit {
+            common_flags
+        } else {
+            numeric_flags
+        },
     );
     layer.draw_text(
         value_font,
@@ -1340,7 +1361,11 @@ unsafe fn render_widget_layered(hwnd: HWND) {
         hour_color,
         &hour_text,
         hour_value,
-        numeric_flags,
+        if no_limit {
+            common_flags
+        } else {
+            numeric_flags
+        },
     );
     layer.draw_text(
         value_font,
@@ -1424,7 +1449,9 @@ fn full_system_column(system: system_usage::SystemUsage) -> bool {
 
 fn full_columns(quota: &WidgetQuota, system: system_usage::SystemUsage) -> (bool, bool) {
     let full = match quota {
-        WidgetQuota::Ready { weekly, five_hour } => [weekly, five_hour]
+        WidgetQuota::Ready {
+            weekly, five_hour, ..
+        } => [weekly, five_hour]
             .into_iter()
             .flatten()
             .any(|q| q.remaining_percent() == 100),
@@ -1472,7 +1499,9 @@ unsafe fn widget_columns(
     };
     let quota_value_left = quota_left + padding + label_width(week, hour) + gap;
     let quota_reset_left = quota_value_left + percent(full.1) + gap;
-    let width = quota_reset_left + reset + padding;
+    let width = (quota_reset_left + reset)
+        .max(quota_value_left + text_width(dc, value, "No Limit") + 1)
+        + padding;
     DeleteObject(value);
     let columns = WidgetColumns {
         padding,
@@ -2844,6 +2873,10 @@ mod tests {
                             >= text_width(dc, font, "97%")
                     );
                     for c in [normal, mini, compact] {
+                        assert!(
+                            c.width - c.padding - c.quota_value_left
+                                >= text_width(dc, font, "No Limit")
+                        );
                         for value in ["1%", "88%", "100%"] {
                             if value == "100%" && c.width == compact.width {
                                 continue;
@@ -3062,8 +3095,11 @@ mod resource_tests {
         .into_iter()
         .enumerate()
         {
+            let plan = ["Pro", "Plus", "Free"][i];
             let usage = UsageSnapshot {
-                five_hour: Some(QuotaWindow {
+                plan: Some(plan.into()),
+                weekly_only: i != 1,
+                five_hour: (i == 1).then_some(QuotaWindow {
                     used_percent: f64::from(100 - hours),
                     window_duration_minutes: 300,
                     resets_at: now + minutes * 60,
@@ -3084,7 +3120,7 @@ mod resource_tests {
                     key: format!("fixture-{i}::workspace"),
                     email: format!("fixture-{i}@example.invalid"),
                     alias: name.into(),
-                    plan: "Plus".into(),
+                    plan: plan.into(),
                 },
                 active: i == 0,
                 usage: Some(usage),

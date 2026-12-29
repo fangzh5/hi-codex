@@ -19,6 +19,8 @@ impl QuotaWindow {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageSnapshot {
+    pub plan: Option<String>,
+    pub weekly_only: bool,
     pub five_hour: Option<QuotaWindow>,
     pub weekly: Option<QuotaWindow>,
     pub other: Vec<QuotaWindow>,
@@ -26,6 +28,14 @@ pub struct UsageSnapshot {
 }
 
 impl UsageSnapshot {
+    pub fn no_hour_limit(&self) -> bool {
+        self.weekly_only
+            && self
+                .plan
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("pro"))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.five_hour.is_none() && self.weekly.is_none() && self.other.is_empty()
     }
@@ -137,6 +147,22 @@ pub fn parse_rate_limit_response(response: &Value) -> Result<UsageSnapshot, Stri
         }
     }
 
+    // A missing field or malformed second window is not evidence of a weekly-only plan.
+    if let Some(bucket) = bucket {
+        snapshot.plan = bucket
+            .get("planType")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        snapshot.weekly_only = snapshot.weekly.is_some()
+            && snapshot.five_hour.is_none()
+            && snapshot.other.is_empty()
+            && [("primary", "secondary"), ("secondary", "primary")]
+                .iter()
+                .any(|&(a, b)| {
+                    bucket.get(a).is_some_and(Value::is_null)
+                        && bucket[b]["windowDurationMins"].as_u64() == Some(WEEK_MINUTES)
+                });
+    }
     if snapshot.is_empty() {
         Err("No Codex usage windows were returned for this account".to_owned())
     } else {
@@ -213,6 +239,25 @@ mod tests {
         let snapshot = parse_rate_limit_response(&response).unwrap();
         assert!(snapshot.five_hour.is_none());
         assert_eq!(snapshot.weekly.unwrap().remaining_percent(), 90);
+    }
+
+    #[test]
+    fn only_pro_with_an_explicit_weekly_only_response_has_no_hour_limit() {
+        let mut r = json!({"result":{"rateLimits":{"planType":"pro","primary":{"windowDurationMins":10080,"usedPercent":25,"resetsAt":2000600000}}}});
+        let check = |r: &Value| parse_rate_limit_response(r).unwrap().no_hour_limit();
+        assert!(!check(&r));
+        r["result"]["rateLimits"]["secondary"] = Value::Null;
+        assert!(check(&r));
+        for plan in ["free", "plus", "unknown"] {
+            r["result"]["rateLimits"]["planType"] = json!(plan);
+            assert!(!check(&r));
+        }
+        r["result"]["rateLimits"]["planType"] = json!("Pro");
+        r["result"]["rateLimits"]["secondary"] = json!({"windowDurationMins":300});
+        assert!(!check(&r));
+        r["result"]["rateLimits"]["secondary"] =
+            json!({"windowDurationMins":300,"usedPercent":100,"resetsAt":2000600000});
+        assert!(!check(&r));
     }
 
     #[test]
