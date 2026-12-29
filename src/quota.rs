@@ -4,6 +4,21 @@ use std::collections::HashSet;
 pub const FIVE_HOUR_MINUTES: u64 = 300;
 pub const WEEK_MINUTES: u64 = 10_080;
 
+// Preserve the server's plan ID and group only known personal tiers for display.
+pub fn plan_badge(plan: &str) -> Option<&'static str> {
+    let plan = plan.trim();
+    if ["pro", "prolite", "promax"]
+        .iter()
+        .any(|id| plan.eq_ignore_ascii_case(id))
+    {
+        Some("Pro")
+    } else {
+        ["Free", "Plus"]
+            .into_iter()
+            .find(|id| plan.eq_ignore_ascii_case(id))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct QuotaWindow {
     pub used_percent: f64,
@@ -29,11 +44,7 @@ pub struct UsageSnapshot {
 
 impl UsageSnapshot {
     pub fn no_hour_limit(&self) -> bool {
-        self.weekly_only
-            && self
-                .plan
-                .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case("pro"))
+        self.weekly_only && self.plan.as_deref().and_then(plan_badge) == Some("Pro")
     }
 
     pub fn is_empty(&self) -> bool {
@@ -242,17 +253,31 @@ mod tests {
     }
 
     #[test]
+    fn plan_labels_follow_the_live_personal_tier() {
+        for id in ["pro", "prolite", "ProLite", "promax", "ProMax"] {
+            assert_eq!(plan_badge(id), Some("Pro"));
+        }
+        assert_eq!(plan_badge("plus"), Some("Plus"));
+        assert_eq!(plan_badge("free"), Some("Free"));
+        assert_eq!(plan_badge("self_serve_business_prolite"), None);
+        assert_eq!(plan_badge("profile"), None);
+    }
+
+    #[test]
     fn only_pro_with_an_explicit_weekly_only_response_has_no_hour_limit() {
         let mut r = json!({"result":{"rateLimits":{"planType":"pro","primary":{"windowDurationMins":10080,"usedPercent":25,"resetsAt":2000600000}}}});
         let check = |r: &Value| parse_rate_limit_response(r).unwrap().no_hour_limit();
         assert!(!check(&r));
         r["result"]["rateLimits"]["secondary"] = Value::Null;
-        assert!(check(&r));
+        for plan in ["pro", "prolite", "promax"] {
+            r["result"]["rateLimits"]["planType"] = json!(plan);
+            assert!(check(&r));
+        }
         for plan in ["free", "plus", "unknown"] {
             r["result"]["rateLimits"]["planType"] = json!(plan);
             assert!(!check(&r));
         }
-        r["result"]["rateLimits"]["planType"] = json!("Pro");
+        r["result"]["rateLimits"]["planType"] = json!("prolite");
         r["result"]["rateLimits"]["secondary"] = json!({"windowDurationMins":300});
         assert!(!check(&r));
         r["result"]["rateLimits"]["secondary"] =

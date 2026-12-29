@@ -102,6 +102,7 @@ fn main() {
     }
 
     let _instance = match instance::InstanceGuard::acquire() {
+        Err(_) if args.get(1).is_some_and(|a| a == "--after-maintenance") => return,
         Ok(instance) => instance,
         Err(error) => {
             let (message, icon) = match error {
@@ -126,5 +127,6 @@ fn main() {
         }
     };
 
+    taskbar_recovery::cancel_pending_restart();
     ui::run();
 }

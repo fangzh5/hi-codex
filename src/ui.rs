@@ -185,6 +185,7 @@ enum Status {
 #[derive(Clone, Debug)]
 struct AppState {
     status: Status,
+    usage_key: Option<String>,
     usage: UsageSnapshot,
     account: rpc::AccountSummary,
     updated_at: Option<i64>,
@@ -199,6 +200,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             status: Status::Loading,
+            usage_key: None,
             usage: UsageSnapshot::default(),
             account: rpc::AccountSummary::default(),
             updated_at: None,
@@ -311,9 +313,7 @@ fn trigger_refresh() {
             REFRESHING.store(false, Ordering::Release);
             return;
         };
-        let manager = alerts_enabled()
-            .then(accounts::AccountManager::current)
-            .and_then(Result::ok);
+        let manager = accounts::AccountManager::current().ok();
         let key = manager
             .as_ref()
             .and_then(accounts::AccountManager::active_key);
@@ -336,9 +336,10 @@ fn trigger_refresh() {
                 match result {
                     Ok(result) => {
                         let now = now_unix();
-                        if let Some(key) = key {
-                            observe_usage(&key, &result.usage, now);
+                        if let Some(key) = key.as_deref() {
+                            observe_usage(key, &result.usage, now);
                         }
+                        state.usage_key = key;
                         state.usage = result.usage;
                         state.account = result.account;
                         state.updated_at = Some(now);
@@ -751,7 +752,29 @@ unsafe fn append_account_menu(menu: HMENU) -> Vec<accounts::Account> {
     );
     let result = accounts::AccountManager::current().and_then(|manager| manager.list());
     let accounts = match result {
-        Ok(list) => {
+        Ok(mut list) => {
+            // Menu labels must use refreshed plans too, without rewriting saved credentials.
+            if let Some(state) = STATE.get().and_then(|s| s.lock().ok()) {
+                for account in &mut list.accounts {
+                    let usage = if state.usage_key.as_ref() == Some(&account.key)
+                        && list.active_key == state.usage_key
+                    {
+                        Some(&state.usage)
+                    } else {
+                        state
+                            .saved_accounts
+                            .iter()
+                            .find(|row| !row.active && row.account.key == account.key)
+                            .and_then(|row| row.usage.as_ref())
+                    };
+                    let plan = usage
+                        .and_then(|u| u.plan.as_deref())
+                        .unwrap_or(&account.plan);
+                    if let Some(label) = crate::quota::plan_badge(plan) {
+                        account.plan = label.to_owned();
+                    }
+                }
+            }
             AppendMenuW(submenu, MF_SEPARATOR, 0, null());
             let delete_menu = CreatePopupMenu();
             if delete_menu != 0 {
@@ -1049,7 +1072,9 @@ impl WidgetLayer<'_> {
         SetBkMode(self.mask_dc, TRANSPARENT as i32);
         SetTextColor(self.mask_dc, rgb(255, 255, 255));
         let value = wide(text);
-        DrawTextW(self.mask_dc, value.as_ptr(), -1, &mut rect, flags);
+        if text != UNLIMITED_LABEL || !draw_unlimit(self.mask_dc, &value, rect, flags) {
+            DrawTextW(self.mask_dc, value.as_ptr(), -1, &mut rect, flags);
+        }
         SelectObject(self.mask_dc, old_font);
 
         let mask = std::slice::from_raw_parts(self.mask_bits as *const u8, byte_count);
@@ -1179,12 +1204,14 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     };
     let half = height / 2;
     let show_system_usage = SYSTEM_USAGE_ENABLED.load(Ordering::Acquire);
+    let no_limit = matches!(&quota, WidgetQuota::Ready { no_limit: true, .. });
     let columns = widget_columns(
         mask_dc,
         dpi,
         minimal,
         show_system_usage,
         full_columns(&quota, system),
+        no_limit,
     );
     let WidgetColumns {
         padding,
@@ -1272,7 +1299,6 @@ unsafe fn render_widget_layered(hwnd: HWND) {
     layer.draw_text(label_font, label_color, week, week_label, label_flags);
     layer.draw_text(label_font, label_color, hour, hour_label, label_flags);
 
-    let no_limit = matches!(&quota, WidgetQuota::Ready { no_limit: true, .. });
     let (week_text, week_reset, hour_text, hour_reset, week_color, hour_color) = match quota {
         WidgetQuota::Loading => (
             "\u{2026}".to_owned(),
@@ -1296,14 +1322,14 @@ unsafe fn render_widget_layered(hwnd: HWND) {
             quota_value(weekly.as_ref()),
             quota_reset_compact(weekly.as_ref()),
             if no_limit {
-                "No Limit".into()
+                UNLIMITED_LABEL.into()
             } else {
                 quota_value(five_hour.as_ref())
             },
             quota_reset_compact(five_hour.as_ref()),
             color_for(weekly.as_ref()),
             if no_limit {
-                Tone::Good.color(false)
+                value_muted
             } else {
                 color_for(five_hour.as_ref())
             },
@@ -1460,6 +1486,37 @@ fn full_columns(quota: &WidgetQuota, system: system_usage::SystemUsage) -> (bool
     (full_system_column(system), full)
 }
 
+const UNLIMITED_LABEL: &str = "Unlimit";
+
+// At some DPI settings GDI leaves a wide gap after m and crowds the final
+// i against t. Center that i in its available space without moving the t.
+unsafe fn draw_unlimit(dc: HDC, word: &[u16], rect: RECT, flags: u32) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{GetCharABCWidthsW, ABC};
+    let mut metrics: [ABC; 12] = zeroed();
+    if GetCharABCWidthsW(dc, 'i' as u32, 't' as u32, metrics.as_mut_ptr()) == 0 {
+        return false;
+    }
+    let glyph = |ch: u8| &metrics[(ch - b'i') as usize];
+    let i = glyph(b'i');
+    let before = glyph(b'm').abcC + i.abcA;
+    let after = i.abcC + glyph(b't').abcA;
+    let shift = (before - after) / 2;
+    if shift <= 0 {
+        return false;
+    }
+    let mut size = zeroed();
+    if GetTextExtentPoint32W(dc, word.as_ptr(), 5, &mut size) == 0 {
+        return false;
+    }
+    let mut r = rect;
+    DrawTextW(dc, word.as_ptr(), 5, &mut r, flags);
+    r.left = rect.left + size.cx - shift;
+    DrawTextW(dc, word[5..].as_ptr(), 1, &mut r, flags);
+    r.left = rect.left + size.cx + i.abcA + i.abcB as i32 + i.abcC;
+    DrawTextW(dc, word[6..].as_ptr(), 1, &mut r, flags);
+    true
+}
+
 // Keep positions stable across single- and double-digit readings. In Minimal
 // only the pair containing 100% needs room for a third digit.
 unsafe fn widget_columns(
@@ -1468,10 +1525,11 @@ unsafe fn widget_columns(
     minimal: bool,
     system: bool,
     full: (bool, bool),
+    no_limit: bool,
 ) -> WidgetColumns {
-    type Key = (u32, bool, bool, bool, bool);
+    type Key = (u32, bool, bool, bool, bool, bool);
     thread_local! {static LAST:std::cell::Cell<Option<(Key,WidgetColumns)>>=const{std::cell::Cell::new(None)};}
-    let key = (dpi, minimal, system, full.0, full.1);
+    let key = (dpi, minimal, system, full.0, full.1, no_limit);
     if let Some((_, columns)) = LAST.get().filter(|(k, _)| *k == key) {
         return columns;
     }
@@ -1499,9 +1557,10 @@ unsafe fn widget_columns(
     };
     let quota_value_left = quota_left + padding + label_width(week, hour) + gap;
     let quota_reset_left = quota_value_left + percent(full.1) + gap;
-    let width = (quota_reset_left + reset)
-        .max(quota_value_left + text_width(dc, value, "No Limit") + 1)
-        + padding;
+    let mut width = quota_reset_left + reset + padding;
+    if no_limit {
+        width = width.max(quota_value_left + text_width(dc, value, UNLIMITED_LABEL) + 1 + padding);
+    }
     DeleteObject(value);
     let columns = WidgetColumns {
         padding,
@@ -1524,13 +1583,9 @@ unsafe fn widget_width(tray: HWND, dpi: u32) -> i32 {
         return (if system { 230 } else { 140 }) * dpi as i32 / 96;
     }
     let minimal = MINIMAL.load(Ordering::Relaxed);
-    let full = if minimal {
-        let (q, sys) = widget_snapshot();
-        full_columns(&q, sys)
-    } else {
-        (true, true)
-    };
-    let width = widget_columns(dc, dpi, minimal, system, full).width;
+    let (q, sys) = widget_snapshot();
+    let no_limit = matches!(&q, WidgetQuota::Ready { no_limit: true, .. });
+    let width = widget_columns(dc, dpi, minimal, system, full_columns(&q, sys), no_limit).width;
     ReleaseDC(tray, dc);
     width
 }
@@ -2296,6 +2351,8 @@ unsafe fn show_context_menu(hwnd: HWND) {
             }
         }
         MENU_EXIT => {
+            crate::taskbar_recovery::maintenance_restart(false);
+            diagnostics::lifecycle(format_args!("exit requested from menu"));
             DestroyWindow(hwnd);
         }
         _ => {}
@@ -2309,6 +2366,19 @@ unsafe extern "system" fn widget_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            diagnostics::lifecycle(format_args!("WM_CLOSE"));
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
+        windows_sys::Win32::UI::WindowsAndMessaging::WM_ENDSESSION => {
+            let restart = crate::taskbar_recovery::maintenance_close(wparam != 0, lparam);
+            crate::taskbar_recovery::maintenance_restart(restart);
+            diagnostics::lifecycle(format_args!(
+                "WM_ENDSESSION ending={} flags={lparam:#x}",
+                wparam != 0
+            ));
+            DefWindowProcW(hwnd, message, wparam, lparam)
+        }
         windows_sys::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP => {
             let flyout = FLYOUT_WINDOW.load(Ordering::Acquire);
             if flyout != 0 && IsWindowVisible(flyout) != 0 {
@@ -2369,6 +2439,14 @@ unsafe extern "system" fn widget_window_proc(
             0
         }
         WM_TIMER if wparam == TIMER_POSITION => {
+            thread_local! { static LAST: std::cell::Cell<Instant> = std::cell::Cell::new(Instant::now()); }
+            if LAST.get().elapsed() >= Duration::from_secs(300) {
+                LAST.set(Instant::now());
+                diagnostics::lifecycle(format_args!(
+                    "heartbeat visible={}",
+                    IsWindowVisible(hwnd) != 0
+                ));
+            }
             position_widget(hwnd);
             update_taskbar_centering(hwnd);
             if TASKBAR_ACRYLIC.load(Ordering::Acquire) {
@@ -2473,6 +2551,7 @@ unsafe extern "system" fn widget_window_proc(
                     if let Ok(mut state) = state.lock() {
                         state.status = Status::Loading;
                         state.usage = UsageSnapshot::default();
+                        state.usage_key = None;
                         state.account = rpc::AccountSummary::default();
                         state.updated_at = None;
                     }
@@ -2524,6 +2603,7 @@ unsafe extern "system" fn widget_window_proc(
             0
         }
         WM_DESTROY => {
+            diagnostics::lifecycle(format_args!("widget destroyed"));
             clear_reset_icon(hwnd);
             ACCOUNT_OPERATION.store(true, Ordering::Release);
             ACCOUNT_LOGIN_CANCEL.store(true, Ordering::Release);
@@ -2727,6 +2807,8 @@ unsafe fn register_window_class(
 }
 
 pub fn run() {
+    diagnostics::start(accounts::codex_home());
+    diagnostics::lifecycle(format_args!("start v{}", env!("CARGO_PKG_VERSION")));
     crate::locale::load();
     STATE.get_or_init(|| Arc::new(Mutex::new(AppState::default())));
     TASKBAR_CENTERED.store(taskbar::preference_enabled(), Ordering::Release);
@@ -2747,6 +2829,10 @@ pub fn run() {
         if !register_window_class(instance, &widget_class, widget_window_proc)
             || !register_window_class(instance, &flyout_class, flyout_window_proc)
         {
+            diagnostics::lifecycle(format_args!(
+                "window registration failed error={}",
+                GetLastError()
+            ));
             return;
         }
 
@@ -2766,6 +2852,10 @@ pub fn run() {
             null_mut(),
         );
         if hwnd == 0 {
+            diagnostics::lifecycle(format_args!(
+                "widget creation failed error={}",
+                GetLastError()
+            ));
             return;
         }
 
@@ -2814,12 +2904,27 @@ pub fn run() {
         }
 
         let mut message: MSG = zeroed();
-        while GetMessageW(&mut message, 0, 0, 0) > 0 {
+        diagnostics::lifecycle(format_args!("widget ready"));
+        crate::taskbar_recovery::ensure_guardian();
+        loop {
+            let result = GetMessageW(&mut message, 0, 0, 0);
+            if result <= 0 {
+                if result < 0 {
+                    diagnostics::lifecycle(format_args!(
+                        "GetMessage failed error={}",
+                        GetLastError()
+                    ));
+                } else {
+                    diagnostics::lifecycle(format_args!("WM_QUIT code={}", message.wParam));
+                }
+                break;
+            }
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
         WINDOW.store(0, Ordering::Release);
         taskbar::shutdown();
+        diagnostics::lifecycle(format_args!("shutdown complete"));
     }
 }
 
@@ -2863,20 +2968,29 @@ mod tests {
             for dpi in [96, 120, 144, 192] {
                 let font = create_widget_font(dpi, 16, FW_SEMIBOLD);
                 for system in [false, true] {
-                    let normal = widget_columns(dc, dpi, false, system, (true, true));
-                    let mini = widget_columns(dc, dpi, true, system, (true, true));
+                    let normal = widget_columns(dc, dpi, false, system, (true, true), false);
+                    let mini = widget_columns(dc, dpi, true, system, (true, true), false);
                     assert!(mini.width < normal.width);
-                    let compact = widget_columns(dc, dpi, true, system, (false, false));
+                    let compact = widget_columns(dc, dpi, true, system, (false, false), false);
                     assert!(compact.width < mini.width);
                     assert!(
                         compact.quota_reset_left - compact.gap - compact.quota_value_left
                             >= text_width(dc, font, "97%")
                     );
-                    for c in [normal, mini, compact] {
+                    for (minimal, full, base) in [
+                        (false, true, normal),
+                        (true, true, mini),
+                        (true, false, compact),
+                    ] {
+                        let c = widget_columns(dc, dpi, minimal, system, (full, full), true);
+                        assert_eq!(c.quota_value_left, base.quota_value_left);
+                        assert_eq!(c.quota_reset_left, base.quota_reset_left);
                         assert!(
                             c.width - c.padding - c.quota_value_left
-                                >= text_width(dc, font, "No Limit")
+                                >= text_width(dc, font, UNLIMITED_LABEL)
                         );
+                    }
+                    for c in [normal, mini, compact] {
                         for value in ["1%", "88%", "100%"] {
                             if value == "100%" && c.width == compact.width {
                                 continue;
@@ -3095,7 +3209,7 @@ mod resource_tests {
         .into_iter()
         .enumerate()
         {
-            let plan = ["Pro", "Plus", "Free"][i];
+            let plan = ["prolite", "Plus", "Free"][i];
             let usage = UsageSnapshot {
                 plan: Some(plan.into()),
                 weekly_only: i != 1,

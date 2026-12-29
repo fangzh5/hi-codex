@@ -501,7 +501,7 @@ impl Panel {
         self.label(
             self.label,
             palette.muted,
-            "Week",
+            "7d",
             (WEEK, 45, METER, 22),
             DT_LEFT,
         );
@@ -607,19 +607,13 @@ impl Panel {
         };
         let plan = usage
             .and_then(|u| u.plan.as_deref())
-            .or_else(|| {
-                if active {
-                    state.account.plan_type.as_deref()
-                } else {
-                    None
-                }
+            .or(if active {
+                state.account.plan_type.as_deref()
+            } else {
+                None
             })
             .or_else(|| saved.map(|r| r.account.plan.as_str()));
-        let badge = plan.and_then(|p| {
-            ["Free", "Plus", "Pro"]
-                .into_iter()
-                .find(|name| name.eq_ignore_ascii_case(p))
-        });
+        let badge = plan.and_then(crate::quota::plan_badge);
         let mut right = 144;
         if let Some(name) = badge {
             let (ink, bg) = match (name, DARK.get()) {

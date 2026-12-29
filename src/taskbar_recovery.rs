@@ -154,6 +154,81 @@ pub fn clear() -> bool {
     }
 }
 
+// Only a confirmed maintenance close is eligible. Logoff, shutdown, cancelled
+// requests and combined flags must not trigger an automatic launch.
+pub fn maintenance_close(ending: bool, flags: isize) -> bool {
+    ending && flags == 1 // ENDSESSION_CLOSEAPP
+}
+
+const CANCEL: &str = r"Local\HiCodex.CancelMaintenanceRestart";
+
+fn request_name(pid: u32, created: u64) -> String {
+    format!(r"Local\HiCodex.Maintenance.{pid}.{created}")
+}
+
+fn signal(name: &str, set: bool) {
+    use windows_sys::Win32::System::Threading::*;
+    unsafe {
+        let event = OpenEventW(EVENT_MODIFY_STATE, 0, crate::wide(name).as_ptr());
+        if event != 0 {
+            if set {
+                SetEvent(event);
+            } else {
+                ResetEvent(event);
+            }
+            CloseHandle(event);
+        }
+    }
+}
+
+pub fn cancel_pending_restart() {
+    signal(CANCEL, true);
+}
+
+pub fn maintenance_restart(enable: bool) {
+    let pid = std::process::id();
+    if let Some(created) = unsafe { process_created(pid) } {
+        signal(&request_name(pid, created), enable);
+    }
+}
+
+fn restart_after_maintenance(instance: crate::instance::InstanceGuard) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::WAIT_TIMEOUT;
+    use windows_sys::Win32::System::Threading::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+    unsafe {
+        let cancel = CreateEventW(std::ptr::null(), 1, 0, crate::wide(CANCEL).as_ptr());
+        if cancel == 0 {
+            return;
+        }
+        // A manual launch can cancel as soon as it can acquire the instance lock.
+        drop(instance);
+        crate::diagnostics::lifecycle(format_args!("maintenance restart pending 60s"));
+        let result = WaitForSingleObject(cancel, 60_000);
+        CloseHandle(cancel);
+        if result != WAIT_TIMEOUT || GetSystemMetrics(SM_SHUTTINGDOWN) != 0 {
+            crate::diagnostics::lifecycle(format_args!("maintenance restart cancelled"));
+            return;
+        }
+    }
+    let result = std::env::current_exe().and_then(|exe| {
+        std::process::Command::new(exe)
+            .arg("--after-maintenance")
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    });
+    match result {
+        Ok(child) => {
+            crate::diagnostics::lifecycle(format_args!("maintenance restart pid={}", child.id()))
+        }
+        Err(e) => crate::diagnostics::lifecycle(format_args!(
+            "maintenance restart failed {:?}",
+            e.raw_os_error()
+        )),
+    }
+}
+
 // A separate process survives a crash of the meter. The event handshake ensures
 // it has opened the exact parent process before we ever alter Explorer.
 pub fn ensure_guardian() -> bool {
@@ -224,31 +299,76 @@ pub fn run_guardian(pid: u32, created: u64, event_name: &str) {
             CloseHandle(process);
             return;
         }
+        let request = CreateEventW(
+            std::ptr::null(),
+            1,
+            0,
+            crate::wide(&request_name(pid, created)).as_ptr(),
+        );
         let ready = SetEvent(event) != 0;
         CloseHandle(event);
+        if ready {
+            crate::diagnostics::start(crate::accounts::codex_home());
+            crate::diagnostics::lifecycle(format_args!("guardian watching pid={pid}"));
+        }
         if !ready || WaitForSingleObject(process, INFINITE) != WAIT_OBJECT_0 {
+            if request != 0 {
+                CloseHandle(request);
+            }
             CloseHandle(process);
             return;
         }
+        let mut code = 0;
+        let known = GetExitCodeProcess(process, &mut code) != 0;
+        if known {
+            crate::diagnostics::lifecycle(format_args!(
+                "guardian observed pid={pid} exit_code={code:#010x}"
+            ));
+        } else {
+            crate::diagnostics::lifecycle(format_args!(
+                "guardian observed pid={pid} exit_code=unknown"
+            ));
+        }
         CloseHandle(process);
+        let restart =
+            request != 0 && known && code == 0 && WaitForSingleObject(request, 0) == WAIT_OBJECT_0;
+        if request != 0 {
+            CloseHandle(request);
+        }
         // A newly launched meter owns recovery if it acquired the instance lock.
-        let Ok(_instance) = crate::instance::InstanceGuard::acquire() else {
+        let Ok(instance) = crate::instance::InstanceGuard::acquire() else {
             return;
         };
         windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(-4isize);
         for _ in 0..20 {
             if crate::taskbar::restore_left() {
-                return;
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         // Preserve the record for startup recovery if Explorer is unavailable.
+        if restart {
+            restart_after_maintenance(instance);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_confirmed_maintenance_restarts() {
+        assert!(maintenance_close(true, 1));
+        assert!(!maintenance_close(false, 1));
+        for flags in [
+            0,
+            0x80000000u32 as isize,
+            0x80000001u32 as isize,
+            0x40000000,
+        ] {
+            assert!(!maintenance_close(true, flags));
+        }
+    }
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     #[test]
     fn recovery_roundtrip_and_owner_checks() {
